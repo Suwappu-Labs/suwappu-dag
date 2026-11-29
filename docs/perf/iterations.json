@@ -64,7 +64,7 @@
     {
       "n": 11,
       "name": "Settled slots",
-      "change": "Commit walk skips rounds whose leader certificate is known committed; the it11 50 ms run uses the full-rate loadgen (1.5k TPS)"
+      "change": "Commit walk skips rounds whose leader certificate is known committed; the it11 50 ms run uses the full-rate loadgen (1.5k TPS). Review L1 follow-up: the skip re-checks each round's certificate count under a DAG guard (exact under any interleaving); a per-round lookup cost +7% (ab1 rows), walking the run in lockstep with the DAG's round index costs -3% vs the previous build (ab2 / it11c rows, interleaved A/B)"
     }
   ]
 }

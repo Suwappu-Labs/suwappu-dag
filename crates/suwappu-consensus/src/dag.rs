@@ -332,6 +332,12 @@ impl DagStore {
         self.by_round.keys().copied()
     }
 
+    /// Live rounds at or above `from` with the number of certificates held
+    /// at each, ascending (no allocation).
+    pub fn round_sizes_from(&self, from: Round) -> impl Iterator<Item = (Round, usize)> + '_ {
+        self.by_round.range(from..).map(|(r, v)| (*r, v.len()))
+    }
+
     /// Live rounds, highest first (no allocation).
     pub fn rounds_rev(&self) -> impl Iterator<Item = Round> + '_ {
         self.by_round.keys().rev().copied()

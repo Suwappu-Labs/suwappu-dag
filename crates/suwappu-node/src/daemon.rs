@@ -4881,7 +4881,6 @@ async fn try_commit(
     };
     // (round, certificates held at that round when it was found settled)
     let mut newly_settled: Vec<(Round, usize)> = Vec::new();
-    let mut settled_guard: Option<tokio::sync::RwLockReadGuard<'_, DagStore>> = None;
     // IQ-008 D3: the DAG holds only rounds above the gc round, so this
     // walk is O(gc_depth) per pass instead of O(chain age).
     let candidate_rounds: BTreeSet<u64> = {
@@ -4896,7 +4895,8 @@ async fn try_commit(
     // diverge post-roots between honest nodes (round-4 consensus review).
     // Every node therefore commits a strictly-growing prefix of the
     // canonical finalize order.
-    'commit: for round in candidate_rounds {
+    let mut rounds = candidate_rounds.into_iter();
+    'commit: while let Some(mut round) = rounds.next() {
         // Obsolete slots are never committed (IQ-008 D1). The DAG has
         // already dropped them; this guard covers the window between a
         // gc-round advance and the prune that follows it.
@@ -4904,21 +4904,43 @@ async fn try_commit(
             continue;
         }
         // A settled round is skipped only if the DAG still holds exactly
-        // the certificates it held when the round was found settled. One
-        // read guard spans a run of settled rounds and is dropped before
-        // the inner lock below (lock order inner → dag).
-        if let Some(&held) = settled.get(&round) {
-            if settled_guard.is_none() {
-                settled_guard = Some(state.dag.read().await);
-            }
-            if settled_guard
-                .as_ref()
-                .is_some_and(|dag| dag.round_hashes(round).len() == held)
-            {
-                continue;
+        // the certificates it held when the round was found settled, read
+        // under a DAG guard at the slot as the decision itself would be.
+        // A run of skippable rounds is walked under one guard, merging the
+        // walk's rounds with the settled marks and the DAG's round index
+        // (one iterator step per round, no lookups); the guard is dropped
+        // before the inner lock below (lock order inner → dag).
+        if settled.contains_key(&round) {
+            let resume = {
+                let dag = state.dag.read().await;
+                let mut marks = settled.range(round..).peekable();
+                let mut sizes = dag.round_sizes_from(round).peekable();
+                loop {
+                    while marks.peek().is_some_and(|(r, _)| **r < round) {
+                        marks.next();
+                    }
+                    while sizes.peek().is_some_and(|(r, _)| *r < round) {
+                        sizes.next();
+                    }
+                    let held = marks.peek().filter(|(r, _)| **r == round).map(|(_, n)| **n);
+                    let live = sizes
+                        .peek()
+                        .filter(|(r, _)| *r == round)
+                        .map_or(0, |(_, n)| *n);
+                    if !is_obsolete(round, local_gc_round) && held != Some(live) {
+                        break Some(round);
+                    }
+                    match rounds.next() {
+                        Some(next) => round = next,
+                        None => break None,
+                    }
+                }
+            };
+            match resume {
+                Some(r) => round = r,
+                None => break 'commit,
             }
         }
-        settled_guard = None;
         // IQ-010 D4: the slot is decided under the committee pinned to its
         // round's epoch. That committee is fixed by the crossing into the
         // previous epoch; until that crossing has been committed the walk
@@ -5161,9 +5183,6 @@ async fn try_commit(
             }
         }
     }
-
-    // A walk ending on a run of settled rounds still holds the guard.
-    drop(settled_guard);
 
     // Record the rounds found settled. A certificate admitted at one of
     // them since the check (it would have cleared the mark) changes the
