@@ -8,10 +8,12 @@
 //! - `indirect_rule_unchanged` — `decide_slot_for` over the same DAGs
 //!   equals a reference that uses the full causal history, for every slot.
 //! - `sweep_stopping_at_settled_commits_is_exact` — simulating a commit
-//!   sequence (leaders in any order, late flips included, floors as the
-//!   daemon derives them), a sweep that stops at certificates committed
-//!   under a floor at or below its own returns exactly the uncommitted
-//!   certificates the full sweep would.
+//!   sequence (leaders in any order, late flips included, per-sweep depths,
+//!   floors clamped up to a monotone gc round, sweeps cut short by a
+//!   deferral, replay commits with no floor, the DAG growing between
+//!   sweeps, pruning at or below the gc round), a sweep that stops at
+//!   certificates committed under a floor at or below its own returns
+//!   exactly the uncommitted certificates the full sweep would.
 //! - `history_order_matches_lookup_sort` — `causal_history` and
 //!   `causal_history_bounded` return exactly the (round, author, hash)
 //!   order of a comparator-time-lookup sort (the pre-perf-loop code).
@@ -222,32 +224,76 @@ proptest! {
         omit in any::<u64>(),
         masks in proptest::collection::vec(any::<u8>(), 1..32),
         seed in any::<u8>(),
-        order in proptest::collection::vec(any::<u16>(), 1..12),
-        depth in 1u64..8,
+        // Per step: (leader pick, depth, prefix cut, grow by, gc step, kind)
+        steps in proptest::collection::vec(
+            (any::<u16>(), 1u64..8, any::<u8>(), 0usize..12, 0u64..3, any::<u8>()),
+            1..16,
+        ),
     ) {
-        use std::collections::HashMap;
+        use std::collections::{HashMap, HashSet};
         let certs = build_sparse(n, rounds, omit, &masks, seed);
-        let dag = store(&certs, None);
-        // committed hash -> floor of the sweep that committed it
-        let mut committed: HashMap<CertHash, Option<Round>> = HashMap::new();
-        for pick in order {
-            let leader = &certs[pick as usize % certs.len()];
+        // The DAG grows between sweeps (topological admission order);
+        // inserts refused below the gc round are dropped, as the daemon
+        // drops obsolete certificates.
+        let mut dag = DagStore::new();
+        let mut admitted = 0usize;
+        let admit = |dag: &mut DagStore, upto: usize, admitted: &mut usize| {
+            while *admitted < upto.min(certs.len()) {
+                let _ = dag.insert(certs[*admitted].clone());
+                *admitted += 1;
+            }
+        };
+        admit(&mut dag, certs.len() / 2 + 1, &mut admitted);
+        let mut committed: HashSet<CertHash> = HashSet::new();
+        // committed hash -> floor of the sweep that committed it (absent
+        // for certificates marked committed by recovery replay)
+        let mut floors: HashMap<CertHash, Option<Round>> = HashMap::new();
+        let mut gc: Option<Round> = None;
+        for (pick, depth, cut, grow, gc_step, kind) in steps {
+            admit(&mut dag, admitted + grow, &mut admitted);
+            // Occasionally the simulated gc round advances (monotone) and
+            // everything at or below it is pruned, with its commit state.
+            if gc_step > 0 {
+                let g = gc.map_or(gc_step - 1, |g| g + gc_step);
+                gc = Some(g);
+                dag.prune_below(g);
+                committed.retain(|h| dag.get(h).is_some());
+                floors.retain(|h, _| dag.get(h).is_some());
+            }
+            let live: Vec<&Certificate> = certs[..admitted]
+                .iter()
+                .filter(|c| dag.get(&c.hash()).is_some())
+                .collect();
+            if live.is_empty() {
+                continue;
+            }
+            let leader = live[pick as usize % live.len()];
             let lh = leader.hash();
-            let floor = leader.round.checked_sub(depth);
+            // The daemon's floor: leader round minus depth, clamped up to
+            // the gc round (a late flip below gc).
+            let floor = leader.round.checked_sub(depth).max(gc);
             let full: Vec<CertHash> = causal_history_bounded(&dag, lh, floor)
                 .into_iter()
-                .filter(|h| !committed.contains_key(h))
+                .filter(|h| !committed.contains(h))
                 .collect();
             let fast: Vec<CertHash> = causal_history_bounded_until(&dag, lh, floor, |h| {
-                committed.get(h).is_some_and(|f| *f <= floor)
+                floors.get(h).is_some_and(|f| *f <= floor)
             })
             .into_iter()
-            .filter(|h| !committed.contains_key(h))
+            .filter(|h| !committed.contains(h))
             .collect();
             prop_assert_eq!(&fast, &full);
-            // Commit the sweep in order, recording its floor.
-            for h in full {
-                committed.insert(h, floor);
+            // Commit a prefix of the sweep (a missing block defers the
+            // rest), recording its floor; or, for a replay step, mark the
+            // whole sweep committed with no floor.
+            if kind % 5 == 0 {
+                committed.extend(full);
+            } else {
+                let take = if kind % 3 == 0 { cut as usize % (full.len() + 1) } else { full.len() };
+                for h in full.into_iter().take(take) {
+                    committed.insert(h);
+                    floors.insert(h, floor);
+                }
             }
         }
     }

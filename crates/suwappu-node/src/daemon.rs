@@ -511,14 +511,17 @@ pub(crate) struct StateInner {
     /// per try_commit.
     pub(crate) seen_at: BTreeMap<(AuthorityId, Round), CertHash>,
     /// Rounds whose slot leader certificate (`cert_at(round, leader)`) is
-    /// known committed. A slot's answer can only change when a certificate
-    /// is admitted at that round (an equivocating twin with a smaller
-    /// hash), so admission clears the round, as do pruning and snapshot
-    /// install. The commit walk skips these rounds without a lock or a
-    /// DAG scan; over a 3,000-round window that per-slot check was the
-    /// walk's dominant cost (perf loop). A walk works from a snapshot, so a
-    /// round cleared mid-walk is re-decided by the walk its admission woke.
-    pub(crate) settled_slots: BTreeSet<Round>,
+    /// known committed, with the number of certificates the DAG held at
+    /// that round when it was found so. A slot's answer can only change
+    /// when a certificate is admitted at that round (an equivocating twin
+    /// with a smaller hash), which changes the count. The commit walk skips
+    /// a round only while the live count still matches, read under the
+    /// same DAG guard the old per-slot decision took, so a twin admitted at
+    /// any point before the slot is reached is decided exactly as before.
+    /// Admission, pruning and snapshot install also drop entries. Over a
+    /// 3,000-round window the per-slot decision was the walk's dominant
+    /// cost (perf loop).
+    pub(crate) settled_slots: BTreeMap<Round, usize>,
     /// Equivocations detected at insertion time. The round driver drains
     /// this queue into `Intent::EquivocationEvidence` in this node's next
     /// block (IQ-010 D3); the ejection itself happens when the committed
@@ -859,7 +862,7 @@ impl State {
                 },
                 pending_governance: Vec::new(),
                 seen_at: BTreeMap::new(),
-                settled_slots: BTreeSet::new(),
+                settled_slots: BTreeMap::new(),
                 detected_equivocations: Vec::new(),
                 evidence_emitted: BTreeSet::new(),
                 blocks_by_round: BTreeMap::new(),
@@ -4140,7 +4143,7 @@ async fn prune_state(
             let dag = state.dag.read().await;
             inner.gc_round = Some(gc_round);
             inner.seen_at.retain(|(_, r), _| *r > gc_round);
-            inner.settled_slots.retain(|r| *r > gc_round);
+            inner.settled_slots.retain(|r, _| *r > gc_round);
             inner.evidence_emitted.retain(|(_, r)| *r > gc_round);
             inner.detected_equivocations.retain(|p| p.round > gc_round);
             inner.retired.retain(|_, (_, until)| *until > gc_round);
@@ -4878,6 +4881,7 @@ async fn try_commit(
     };
     // (round, certificates held at that round when it was found settled)
     let mut newly_settled: Vec<(Round, usize)> = Vec::new();
+    let mut settled_guard: Option<tokio::sync::RwLockReadGuard<'_, DagStore>> = None;
     // IQ-008 D3: the DAG holds only rounds above the gc round, so this
     // walk is O(gc_depth) per pass instead of O(chain age).
     let candidate_rounds: BTreeSet<u64> = {
@@ -4899,9 +4903,22 @@ async fn try_commit(
         if is_obsolete(round, local_gc_round) {
             continue;
         }
-        if settled.contains(&round) {
-            continue;
+        // A settled round is skipped only if the DAG still holds exactly
+        // the certificates it held when the round was found settled. One
+        // read guard spans a run of settled rounds and is dropped before
+        // the inner lock below (lock order inner → dag).
+        if let Some(&held) = settled.get(&round) {
+            if settled_guard.is_none() {
+                settled_guard = Some(state.dag.read().await);
+            }
+            if settled_guard
+                .as_ref()
+                .is_some_and(|dag| dag.round_hashes(round).len() == held)
+            {
+                continue;
+            }
         }
+        settled_guard = None;
         // IQ-010 D4: the slot is decided under the committee pinned to its
         // round's epoch. That committee is fixed by the crossing into the
         // previous epoch; until that crossing has been committed the walk
@@ -5072,7 +5089,7 @@ async fn try_commit(
             if state.committed.lock().contains(&h) {
                 continue;
             }
-            // `h` came from `causal_history_bounded` against the live DAG
+            // `h` came from `causal_history_bounded_until` against the live DAG
             // a moment ago. The only way it is gone now is a concurrent
             // prune from another inbox task's `try_commit`; in that case
             // committing finalize-later certs while skipping this one
@@ -5145,6 +5162,9 @@ async fn try_commit(
         }
     }
 
+    // A walk ending on a run of settled rounds still holds the guard.
+    drop(settled_guard);
+
     // Record the rounds found settled. A certificate admitted at one of
     // them since the check (it would have cleared the mark) changes the
     // round's count; such a round is left for the walk that admission woke.
@@ -5155,7 +5175,7 @@ async fn try_commit(
         let gc = inner.gc_round;
         for (round, held) in newly_settled {
             if !is_obsolete(round, gc) && dag.round_hashes(round).len() == held {
-                inner.settled_slots.insert(round);
+                inner.settled_slots.insert(round, held);
             }
         }
     }
@@ -6566,6 +6586,9 @@ async fn run_round_driver(
                 inner.max_observed_round = target_round;
             }
             inner.blocks_by_round.insert(target_round, cert_hash);
+            // Admission drops the settled mark (the count check covers
+            // this too; kept so every admission path clears it).
+            inner.settled_slots.remove(&target_round);
             for (idx, tx_hash) in intent_hash_bytes.iter().enumerate() {
                 inner
                     .tx_to_block
