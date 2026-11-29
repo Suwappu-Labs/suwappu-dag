@@ -434,6 +434,37 @@ When: `suwappu-devnet-halt` alarm fires.
 
 ---
 
+### 7.1 Round pacing and latency
+
+Commit latency is about 2.5 rounds. By default a validator proposes on its
+round timer (`round_ms`, 250 ms in the devnet configs), so p50 latency is
+roughly 700 ms however fast the network is. Set `min_round_ms` in
+`node.toml` to let a round close as soon as its parent quorum and the
+previous leader are present, never sooner than `min_round_ms` after the
+last proposal:
+
+```toml
+round_ms = 250      # pacing bound, leader-wait window, leader-timeout base
+min_round_ms = 25   # responsive rounds; unset = round_ms (timer only)
+```
+
+Measured with `scripts/perf/local-sat.sh` (4 validators on one 4-core
+host, 1.5k TPS):
+
+| Network | Setting | Round | p50 | p99 |
+|---|---|---|---|---|
+| 40 ms RTT (relay) | `round_ms = 50` | 50.6 ms | 149 ms | 221 ms |
+| 40 ms RTT (relay) | `round_ms = 25` | 37.3 ms | 122 ms | 185 ms |
+| 40 ms RTT (relay) | `round_ms = 250`, `min_round_ms = 10` | 24.2 ms | 95 ms | 145 ms |
+| loopback | `round_ms = 250`, `min_round_ms = 10` | 11.5 ms | 42 ms | 72 ms |
+
+Shorter rounds cost CPU per round even when idle; keep `round_ms` large
+so the leader timeout (4 x `round_ms`) does not fire on network jitter.
+Use the same values on every validator. All rounds-denominated windows
+(`gc_depth_rounds`, `rounds_per_epoch`, checkpoint cadence) shrink in
+wall-clock time as rounds get faster: re-check them against the expected
+round time before lowering `min_round_ms` on a live network.
+
 ## 8. Snapshot + restore
 
 Per-validator EBS snapshot is the recovery point for forensics or
