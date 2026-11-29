@@ -230,9 +230,15 @@ impl DagStore {
             }
         }
 
-        // 3. Reject duplicate insertion.
+        // 3. Reject duplicate insertion — live, or already pruned. A
+        //    truthful tombstone is at or below the gc round and the cert
+        //    was refused at step 0; one above it can only come from a
+        //    lying snapshot server, and admitting the cert under it would
+        //    let a later child list a parent whose recorded round is not
+        //    below its own, breaking the round order every history walk
+        //    relies on (perf-loop review L1).
         let hash = cert.hash();
-        if self.certs.contains_key(&hash) {
+        if self.certs.contains_key(&hash) || self.tombstones.contains_key(&hash) {
             return Err(ConsensusError::DuplicateCertificate(hash));
         }
 

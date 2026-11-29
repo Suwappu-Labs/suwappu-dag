@@ -66,8 +66,22 @@ fn build_sparse(n: usize, rounds: u64, omit: u64, masks: &[u8], seed: u8) -> Vec
                 payload_digest: payload,
                 signature: Vec::new(),
             };
+            // An equivocating twin (same author and round, different
+            // payload) on some slots: exercises cert_at's smallest-hash
+            // choice, the hash tie-breaker of the history order and
+            // reachability through twins (perf-loop review L4).
+            let twin = (mask >> 6) & 1 == 1 && r > 0;
+            let twin_cert = twin.then(|| {
+                let mut t = cert.clone();
+                t.payload_digest[3] = 0xEE;
+                t
+            });
             this.push(cert.hash());
             certs.push(cert);
+            if let Some(t) = twin_cert {
+                this.push(t.hash());
+                certs.push(t);
+            }
         }
         prev2 = std::mem::replace(&mut prev, this);
     }
@@ -129,10 +143,12 @@ proptest! {
     ) {
         let certs = build_sparse(n, rounds, omit, &masks, seed);
         let dag = store(&certs, prune);
-        let held: Vec<CertHash> = certs.iter().map(|c| c.hash()).collect();
-        for a in &held {
+        let all: Vec<CertHash> = certs.iter().map(|c| c.hash()).collect();
+        // Every generated certificate, pruned ones included (they must
+        // answer `false` on both sides).
+        for a in &all {
             let history = causal_history(&dag, *a);
-            for t in &held {
+            for t in &all {
                 prop_assert_eq!(reaches(&dag, *a, *t), history.contains(t));
             }
         }

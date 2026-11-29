@@ -66,6 +66,16 @@ pub struct NodeConfig {
     #[serde(default = "default_round_ms")]
     pub round_ms: u64,
 
+    /// Minimum interval between this node's proposals. Unset (the
+    /// default) means `round_ms`: proposals happen on the round timer
+    /// only. Set lower, a round advances as soon as its parent quorum and
+    /// the previous round's leader are present, but never sooner than this
+    /// after the last proposal — latency then follows the network instead
+    /// of the timer. `round_ms` stays the pacing bound, the leader-wait
+    /// window and the leader-timeout base. Clamped to `round_ms`.
+    #[serde(default)]
+    pub min_round_ms: Option<u64>,
+
     /// Superseded by `GenesisManifest::checkpoint_cadence_rounds` (IQ-008
     /// D5): the cadence must be identical mesh-wide, so the manifest is
     /// authoritative and this per-node value is ignored by the daemon.
@@ -505,6 +515,7 @@ mod tests {
             peers: vec![],
             allow_post_genesis_join: false,
             round_ms: 250,
+            min_round_ms: None,
             checkpoint_cadence_rounds: 1,
             mldsa_secret_key_path: "/x".into(),
             bls_secret_key_path: "/x".into(),

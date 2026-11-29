@@ -88,14 +88,15 @@ pub(crate) struct State {
     pub(crate) blocks: parking_lot::Mutex<HashMap<CertHash, BlockPayload>>,
     pub(crate) committed: parking_lot::Mutex<HashSet<CertHash>>,
     /// Serialises the commit walk (`try_commit`) and every snapshot
-    /// capture. Per-peer inbox tasks each call `try_commit`; without this
-    /// two walks could interleave their `apply_commit` calls (reordering
+    /// capture. In production one commit-walker task runs `try_commit`
+    /// (woken through `commit_notify`); tests and snapshot paths also take
+    /// this lock. Without it two walks could interleave their `apply_commit` calls (reordering
     /// substrate application between honest nodes), and a snapshot could
     /// observe a certificate's commit mark before its block was applied
     /// (the joiner and the recovery replay would then both skip it
     /// forever). Lock order: `commit_lock` → `inner` → `dag`.
     pub(crate) commit_lock: tokio::sync::Mutex<()>,
-    /// Wakes the commit task (`run_commit_walker`). Every certificate and
+    /// Wakes the commit-walker task spawned in `Daemon::start`. Every certificate and
     /// vote used to run a full commit walk inline in its inbox task — about
     /// sixteen walks per round per node, queued on `commit_lock`. A
     /// `Notify` holds at most one permit, so the requests raised while a
@@ -103,6 +104,10 @@ pub(crate) struct State {
     /// the latest of them: nothing is lost, nothing is walked twice (perf
     /// loop, iteration 5).
     pub(crate) commit_notify: tokio::sync::Notify,
+    /// Wakes a responsive round driver (`NodeConfig::min_round_ms`) when a
+    /// certificate is admitted, so a round can close on its quorum instead
+    /// of waiting for the next timer tick.
+    pub(crate) round_notify: tokio::sync::Notify,
     /// Fault-injection knob (`/goal` B2, IQ-009 D5): when set, the round
     /// driver broadcasts its certificates but withholds their blocks, and
     /// no block is served on `GetBlock` / `GetCert` / `GetCertsByRound`.
@@ -777,6 +782,7 @@ impl State {
             committed: parking_lot::Mutex::new(HashSet::new()),
             commit_lock: tokio::sync::Mutex::new(()),
             commit_notify: tokio::sync::Notify::new(),
+            round_notify: tokio::sync::Notify::new(),
             withhold_blocks: std::sync::atomic::AtomicBool::new(false),
             equivocate: std::sync::atomic::AtomicBool::new(false),
             stake_table: tokio::sync::RwLock::new(stake_table),
@@ -983,6 +989,7 @@ impl Daemon {
         let self_id: AuthorityId = cfg.authority_id;
         let self_label = cfg.self_id.clone();
         let round_ms = cfg.round_ms;
+        let min_round_ms = cfg.min_round_ms.unwrap_or(round_ms).min(round_ms);
         validate_manifest(&manifest)?;
 
         let (log, log_task) = EventLog::start(&cfg.event_log_path).await?;
@@ -1041,6 +1048,8 @@ impl Daemon {
                 recovered_leader_round = ?recovered,
                 "persistence enabled"
             );
+            // The walker task starts below; give it a walk to run.
+            state.commit_notify.notify_one();
         }
 
         // DAG-S31.4 / A3: client + JSON-RPC intent submissions flow
@@ -1119,7 +1128,16 @@ impl Daemon {
             let log = log.clone();
             let self_label = self_label.clone();
             tasks.push(tokio::spawn(async move {
-                run_round_driver(self_label, self_id, round_ms, state, outbound, log).await;
+                run_round_driver(
+                    self_label,
+                    self_id,
+                    round_ms,
+                    min_round_ms,
+                    state,
+                    outbound,
+                    log,
+                )
+                .await;
             }));
         }
 
@@ -1714,8 +1732,8 @@ fn reply_to(
 
 /// A certificate arrived (live gossip, a `GetCert` / `GetCertsByRound`
 /// reply, or a parked certificate whose block just arrived): admit it
-/// through `ingest_cert`, vote for everything admitted if seated, and run
-/// the commit walk.
+/// through `ingest_cert`, vote for everything admitted if seated, and wake
+/// the commit walker (and a responsive round driver).
 #[allow(clippy::too_many_arguments)]
 async fn handle_cert(
     state: &State,
@@ -1738,6 +1756,9 @@ async fn handle_cert(
         );
     }
     let inserted = ingest_cert(state, cert, from, Some(outbound)).await;
+    if !inserted.is_empty() {
+        state.round_notify.notify_one();
+    }
     // Post-genesis joiners ingest and commit but do not vote until seated
     // in the Authority Ring: an unseated vote carries zero stake in
     // `validator_quorum_met` anyway, and emitting it would just be gossip
@@ -3334,6 +3355,9 @@ async fn handle_snapshot_chunk(
         c
     };
     install_snapshot(state, snap.clone(), false).await;
+    // Certificates admitted around the install may already decide slots;
+    // walk now rather than wait for the next message.
+    state.commit_notify.notify_one();
     {
         let mut inner = state.inner.lock().await;
         inner.needs_snapshot = false;
@@ -6012,23 +6036,46 @@ async fn run_round_driver(
     self_label: String,
     self_id: AuthorityId,
     round_ms: u64,
+    min_round_ms: u64,
     state: Arc<State>,
     outbound: Arc<HashMap<PeerId, tokio::sync::mpsc::Sender<WireMessage>>>,
     log: EventLog,
 ) {
     let mut tick = tokio::time::interval(Duration::from_millis(round_ms));
+    // A late iteration delays the following ticks instead of bursting the
+    // missed ones, so `elapsed` bounds below hold in wall-clock time.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Responsive rounds (perf loop): with `min_round_ms < round_ms` the
+    // driver also wakes on every admitted certificate and proposes once
+    // the parent quorum (and the previous leader, below) is present and
+    // `min_round_ms` has passed since its last proposal. Timing only: the
+    // gate, the parent set and the commit rule are the timer path's.
+    let responsive = min_round_ms < round_ms;
+    let min_round = Duration::from_millis(min_round_ms);
     // Per-round leader timeout: if we haven't advanced after this much
     // elapsed wall-clock, force-propose with whatever parents we have
     // (≥ f+1). Bypasses the strict quorum gate so a slow peer can't
     // permanently stall the cluster. Matches Sui's `leader_timeout`.
     let leader_timeout = Duration::from_millis(round_ms * LEADER_TIMEOUT_ROUNDS as u64);
-    // Ticks fire every `round_ms` and `elapsed` counts from the last
-    // proposal, so 1.5 rounds admits exactly one extra tick of leader wait.
+    // `elapsed` is wall-clock time since the last proposal, so the leader
+    // wait is bounded by 1.5 x `round_ms` (with `MissedTickBehavior::Delay`
+    // that is one extra tick on the timer path).
     let leader_wait = Duration::from_millis(round_ms * 3 / 2);
     let mut round_started_at = tokio::time::Instant::now();
 
     loop {
-        tick.tick().await;
+        if responsive {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = state.round_notify.notified() => {}
+            }
+            let since = round_started_at.elapsed();
+            if since < min_round {
+                tokio::time::sleep(min_round - since).await;
+            }
+        } else {
+            tick.tick().await;
+        }
 
         // Post-genesis joiners: never author until seated in the
         // Authority Ring (admitted at an epoch boundary). Every peer's
@@ -6835,6 +6882,7 @@ mod tests {
             metrics_listen: None,
             data_dir: None,
             store_fsync: false,
+            min_round_ms: None,
         };
         let d = Daemon::start(cfg.clone(), manifest).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -6926,6 +6974,7 @@ mod tests {
             metrics_listen: None,
             data_dir: None,
             store_fsync: false,
+            min_round_ms: None,
         };
         let d = Daemon::start(cfg.clone(), manifest).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -7050,6 +7099,7 @@ mod tests {
                 metrics_listen: None,
                 data_dir: None,
                 store_fsync: false,
+                min_round_ms: None,
             };
             let d = Daemon::start(cfg, manifest.clone()).await.unwrap();
             daemons.push(d);
@@ -7159,6 +7209,7 @@ mod tests {
                 metrics_listen: None,
                 data_dir: None,
                 store_fsync: false,
+                min_round_ms: None,
             };
             let d = Daemon::start(cfg, manifest.clone()).await.unwrap();
             daemons.push(d);
@@ -7345,6 +7396,7 @@ mod tests {
                     None
                 },
                 store_fsync: false,
+                min_round_ms: None,
             }
         };
 
@@ -8085,6 +8137,120 @@ mod tests {
         }
     }
 
+    /// Responsive rounds (`min_round_ms`): with a 250 ms round timer and a
+    /// 10 ms minimum, a loopback mesh closes rounds on their quorum, not on
+    /// the timer. The timer path cannot pass ~12 rounds in 3 s here; the
+    /// responsive path must pass 40 on every node, with agreeing commits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn responsive_rounds_close_on_quorum_not_on_the_timer() {
+        let _serial = mesh_serial().await;
+        let n = 4u32;
+        let base_port: u16 = 25_300;
+        let keypairs: Vec<(
+            suwappu_crypto::mldsa::PublicKey,
+            suwappu_crypto::mldsa::SecretKey,
+        )> = (0..n).map(|_| suwappu_crypto::mldsa::keypair()).collect();
+        let manifest = GenesisManifest {
+            network_id: "test-responsive-4n".into(),
+            validators: (0..n)
+                .map(|i| GenesisValidator {
+                    authority_id: i,
+                    label: format!("v{}", i),
+                    mldsa_public_key_hex: hex::encode(keypairs[i as usize].0.as_bytes()),
+                    bls_public_key_hex: "00".into(),
+                    validator_stake_suwappu: 150_000,
+                    authority_stake_suwappu: 150_000,
+                })
+                .collect(),
+            corridors: Vec::new(),
+            prebalances: Vec::new(),
+            rounds_per_epoch: 1024,
+            gc_depth_rounds: 4096,
+            checkpoint_cadence_rounds: 8,
+        };
+        let mut daemons = Vec::new();
+        for i in 0..n {
+            let peers: Vec<Peer> = (0..n)
+                .filter(|j| *j != i)
+                .map(|j| Peer {
+                    id: format!("v{}", j),
+                    addr: format!("127.0.0.1:{}", base_port + j as u16)
+                        .parse::<SocketAddr>()
+                        .unwrap(),
+                })
+                .collect();
+            let cfg = NodeConfig {
+                self_id: format!("v{}", i),
+                authority_id: i,
+                listen: format!("127.0.0.1:{}", base_port + i as u16)
+                    .parse::<SocketAddr>()
+                    .unwrap(),
+                client_listen: format!("127.0.0.1:{}", base_port + 100 + i as u16)
+                    .parse::<SocketAddr>()
+                    .unwrap(),
+                rpc_listen: None,
+                peers,
+                allow_post_genesis_join: false,
+                round_ms: 250,
+                min_round_ms: Some(10),
+                checkpoint_cadence_rounds: 1,
+                mldsa_secret_key_path: write_mldsa_key_file(&keypairs[i as usize].1),
+                bls_secret_key_path: "/dev/null".into(),
+                genesis_manifest_path: "/dev/null".into(),
+                event_log_path: std::env::temp_dir()
+                    .join(format!("suwappu-daemon-responsive-test-v{}.ndjson", i)),
+                max_client_connections: 256,
+                client_idle_timeout_ms: 30_000,
+                client_per_ip_limit: 8,
+                rpc_per_ip_capacity: 60,
+                rpc_per_ip_refill_per_sec: 10,
+                bridge_oracle_address: None,
+                bridge_network_id: None,
+                metrics_listen: None,
+                data_dir: None,
+                store_fsync: false,
+            };
+            daemons.push(Daemon::start(cfg, manifest.clone()).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut frontiers = Vec::new();
+        for d in &daemons {
+            frontiers.push(
+                d.state
+                    .inner
+                    .lock()
+                    .await
+                    .last_committed_leader_round
+                    .unwrap_or(0),
+            );
+        }
+        assert!(
+            frontiers.iter().all(|f| *f >= 40),
+            "rounds did not close on quorum: frontiers {frontiers:?} after 3 s at round_ms 250"
+        );
+        // Agreement: every node committed the same certificates up to a
+        // margin below the slowest frontier (no fork from faster pacing).
+        let bound = frontiers.iter().min().unwrap().saturating_sub(10);
+        let sets: Vec<BTreeSet<CertHash>> = daemons
+            .iter()
+            .map(|d| {
+                let committed = d.state.committed.lock().clone();
+                let blocks = d.state.blocks.lock();
+                committed
+                    .into_iter()
+                    .filter(|h| blocks.get(h).is_some_and(|b| b.round <= bound))
+                    .collect()
+            })
+            .collect();
+        assert!(!sets[0].is_empty());
+        for w in sets.windows(2) {
+            assert_eq!(
+                w[0], w[1],
+                "nodes committed different sets up to round {bound}"
+            );
+        }
+    }
+
     /// IQ-010 D3, the `/goal` B2 equivocation fault: one of four
     /// validators signs two conflicting certificates per round for a
     /// while. Every honest node admits both (two per slot), carries the
@@ -8161,6 +8327,7 @@ mod tests {
                 metrics_listen: None,
                 data_dir: None,
                 store_fsync: false,
+                min_round_ms: None,
             };
             daemons.push(Daemon::start(cfg, manifest.clone()).await.unwrap());
         }
@@ -9705,6 +9872,7 @@ mod tests {
                 metrics_listen: None,
                 data_dir: None,
                 store_fsync: false,
+                min_round_ms: None,
             };
             daemons.push(Daemon::start(cfg, manifest.clone()).await.unwrap());
         }
@@ -10776,6 +10944,7 @@ mod tests {
             metrics_listen: None,
             data_dir: None,
             store_fsync: false,
+            min_round_ms: None,
         };
         let d = Daemon::start(cfg, manifest).await.unwrap();
         tokio::time::sleep(Duration::from_millis(800)).await;
@@ -10971,6 +11140,7 @@ mod tests {
                 metrics_listen: None,
                 data_dir: None,
                 store_fsync: false,
+                min_round_ms: None,
             }
         };
 
@@ -11419,6 +11589,7 @@ mod tests {
                 metrics_listen: None,
                 data_dir: None,
                 store_fsync: false,
+                min_round_ms: None,
             };
             let d = Daemon::start(cfg, manifest.clone()).await.unwrap();
             daemons.push(d);
@@ -12093,6 +12264,7 @@ mod tests {
             metrics_listen: None,
             data_dir: None,
             store_fsync: false,
+            min_round_ms: None,
         };
         let d = Daemon::start(cfg.clone(), manifest).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -12711,6 +12883,7 @@ mod tests {
             metrics_listen: None,
             data_dir: None,
             store_fsync: false,
+            min_round_ms: None,
         };
         let _d = Daemon::start(cfg.clone(), manifest).await.unwrap();
         // Give the bound listener a tick to accept connections.
@@ -12809,6 +12982,7 @@ mod tests {
             metrics_listen: None,
             data_dir: None,
             store_fsync: false,
+            min_round_ms: None,
         };
         let d = Daemon::start(cfg.clone(), manifest).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -12931,6 +13105,7 @@ mod tests {
             metrics_listen: None,
             data_dir: None,
             store_fsync: false,
+            min_round_ms: None,
         };
         let d = Daemon::start(cfg.clone(), manifest).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -13055,6 +13230,7 @@ mod tests {
             metrics_listen: None,
             data_dir: None,
             store_fsync: false,
+            min_round_ms: None,
         };
         let _d = Daemon::start(cfg.clone(), manifest).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;

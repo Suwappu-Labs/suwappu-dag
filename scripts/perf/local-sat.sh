@@ -14,6 +14,8 @@
 #   LOADGENS=4 CONNS=32 PRESIGN=1 RATE_PER=5000 DURATION=20 LABEL=x ./scripts/perf/local-sat.sh
 #     (several connections per generator lift the per-connection mempool
 #      rate limit; pre-signing keeps generator CPU out of the window)
+#   WAN_DELAY_MS=20 ...   validator links through a 20 ms one-way relay
+#   MIN_ROUND_MS=10 ...   responsive rounds (node config min_round_ms)
 #
 # Requires release binaries:
 #   cargo build --release -p suwappu-crypto --bin suwappu-keygen -p suwappu-node --bins
@@ -40,6 +42,7 @@ PRESIGN_FLAG=""
 OUT_DIR=${OUT_DIR:-target/perf-local}
 HISTORY=${HISTORY:-docs/perf/local-history.csv}
 BASE_PORT=${BASE_PORT:-9300}
+PROXY_PORT=${PROXY_PORT:-9500}
 
 for bin in suwappu-keygen suwappu-node suwappu-loadgen; do
   if [ ! -x "target/release/${bin}" ]; then
@@ -62,6 +65,7 @@ for i in 0 1 2 3; do
     echo "listen = \"127.0.0.1:${base}\""
     echo "client_listen = \"127.0.0.1:$((base + 1))\""
     echo "round_ms = ${ROUND_MS}"
+    [ -n "${MIN_ROUND_MS:-}" ] && echo "min_round_ms = ${MIN_ROUND_MS}"
     echo "checkpoint_cadence_rounds = 1"
     echo "mldsa_secret_key_path = \"${repo_root}/${OUT_DIR}/v${i}/mldsa.sk\""
     echo "bls_secret_key_path = \"${repo_root}/${OUT_DIR}/v${i}/bls.sk\""
@@ -74,18 +78,34 @@ for i in 0 1 2 3; do
       if [ "$j" != "$i" ]; then
         echo "[[peers]]"
         echo "id = \"v${j}\""
-        echo "addr = \"127.0.0.1:$((BASE_PORT + j * 10))\""
+        if [ -n "${WAN_DELAY_MS:-}" ]; then
+          echo "addr = \"127.0.0.1:$((PROXY_PORT + i * 10 + j))\""
+        else
+          echo "addr = \"127.0.0.1:$((BASE_PORT + j * 10))\""
+        fi
       fi
     done
   } > "${OUT_DIR}/v${i}/node.toml"
 done
 
 pids=()
+proxy_pid=""
+if [ -n "${WAN_DELAY_MS:-}" ]; then
+  # Validator-to-validator links through a fixed-delay relay (one port per
+  # directed pair); client traffic stays direct.
+  pairs=""
+  for i in 0 1 2 3; do for j in 0 1 2 3; do
+    [ "$i" != "$j" ] && pairs+=" $((PROXY_PORT + i * 10 + j)):$((BASE_PORT + j * 10))"
+  done; done
+  python3 scripts/perf/delay_proxy.py "${WAN_DELAY_MS}" ${pairs} &
+  proxy_pid=$!
+  sleep 0.5
+fi
 for i in 0 1 2 3; do
   suwappu-node --config "${OUT_DIR}/v${i}/node.toml" > "${OUT_DIR}/logs/v${i}.log" 2>&1 &
   pids+=($!)
 done
-cleanup() { kill "${pids[@]}" 2>/dev/null || true; wait 2>/dev/null || true; }
+cleanup() { kill "${pids[@]}" ${proxy_pid} 2>/dev/null || true; wait 2>/dev/null || true; }
 trap cleanup EXIT
 
 # Warm-up: let the mesh connect and commit a few rounds.
