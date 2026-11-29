@@ -609,7 +609,7 @@ async fn handle_conn(
     network_id: String,
     idle_timeout_ms: u64,
 ) -> io::Result<()> {
-    loop {
+    'conn: loop {
         let bytes = match read_frame_with_timeout(&mut stream, idle_timeout_ms).await {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -629,6 +629,16 @@ async fn handle_conn(
                 signature,
                 signer_pubkey_hash,
             } => {
+                // Admission precheck before the signature (see SubmitBatch).
+                if let Err(e) =
+                    state
+                        .mempool
+                        .precheck(1, DEFAULT_INTENT_PRIORITY, Some(&peer_label), now_ms())
+                {
+                    let resp = ClientResponse::Err(format!("mempool: {}", e));
+                    write_response(&mut stream, &resp).await?;
+                    continue 'conn;
+                }
                 match verify_signed_intent(
                     &state,
                     &network_id,
@@ -678,9 +688,13 @@ async fn handle_conn(
                 ) {
                     Ok(_) => {}
                     Err(e) => {
+                        // Backpressure, not abuse: the connection stays open
+                        // so the client can retry without reconnecting (at
+                        // overload, closing it cost ~1k reconnects per second
+                        // per validator).
                         let resp = ClientResponse::Err(format!("mempool: {}", e));
-                        let _ = write_response(&mut stream, &resp).await;
-                        return Ok(());
+                        write_response(&mut stream, &resp).await?;
+                        continue 'conn;
                     }
                 }
                 log.emit(
@@ -701,6 +715,19 @@ async fn handle_conn(
                     ));
                     let _ = write_response(&mut stream, &resp).await;
                     return Ok(());
+                }
+                // Admission precheck BEFORE any signature work: a batch the
+                // mempool would refuse costs no ML-DSA verification (load
+                // shedding at overload; the connection stays open).
+                if let Err(e) = state.mempool.precheck(
+                    intents.len(),
+                    DEFAULT_INTENT_PRIORITY,
+                    Some(&peer_label),
+                    now_ms(),
+                ) {
+                    let resp = ClientResponse::Err(format!("mempool: {}", e));
+                    write_response(&mut stream, &resp).await?;
+                    continue 'conn;
                 }
                 // Verify every signature BEFORE pushing any intent so a
                 // bad sig anywhere in the batch rejects the whole batch
@@ -765,9 +792,12 @@ async fn handle_conn(
                     ) {
                         Ok(_) => {}
                         Err(e) => {
+                            // Backpressure: reply and keep the connection
+                            // (see the single-intent path). Intents ahead of
+                            // the refused one stay admitted.
                             let resp = ClientResponse::Err(format!("mempool (mid-batch): {}", e));
-                            let _ = write_response(&mut stream, &resp).await;
-                            return Ok(());
+                            write_response(&mut stream, &resp).await?;
+                            continue 'conn;
                         }
                     }
                     log.emit(
@@ -805,9 +835,13 @@ async fn handle_conn(
                 ) {
                     Ok(_) => {}
                     Err(e) => {
+                        // Backpressure, not abuse: the connection stays open
+                        // so the client can retry without reconnecting (at
+                        // overload, closing it cost ~1k reconnects per second
+                        // per validator).
                         let resp = ClientResponse::Err(format!("mempool: {}", e));
-                        let _ = write_response(&mut stream, &resp).await;
-                        return Ok(());
+                        write_response(&mut stream, &resp).await?;
+                        continue 'conn;
                     }
                 }
                 log.emit(
@@ -1006,11 +1040,27 @@ impl LoadGenClient {
     pub async fn submit_batch(&mut self, intents: Vec<Intent>) -> io::Result<Vec<[u8; 32]>> {
         let mut signatures: Vec<Vec<u8>> = Vec::with_capacity(intents.len());
         for intent in intents.iter() {
-            let digest = intent_signing_digest(&self.network_id, intent);
-            let signature = mldsa::sign(&digest, &self.secret_key)
-                .map_err(|e| io::Error::other(format!("sign: {:?}", e)))?;
-            signatures.push(signature.as_bytes().to_vec());
+            signatures.push(self.sign_intent(intent)?);
         }
+        self.submit_signed_batch(intents, signatures).await
+    }
+
+    /// Detached ML-DSA-65 signature over `intent`'s signing digest, as
+    /// `submit_batch` produces it. Lets a load generator sign ahead of a
+    /// measurement window (`submit_signed_batch`).
+    pub fn sign_intent(&self, intent: &Intent) -> io::Result<Vec<u8>> {
+        let digest = intent_signing_digest(&self.network_id, intent);
+        mldsa::sign(&digest, &self.secret_key)
+            .map(|s| s.as_bytes().to_vec())
+            .map_err(|e| io::Error::other(format!("sign: {:?}", e)))
+    }
+
+    /// Submit intents with signatures made earlier by `sign_intent`.
+    pub async fn submit_signed_batch(
+        &mut self,
+        intents: Vec<Intent>,
+        signatures: Vec<Vec<u8>>,
+    ) -> io::Result<Vec<[u8; 32]>> {
         let pkh = self.signer_pubkey_hash();
         let msg = ClientMessage::SubmitBatch {
             intents,

@@ -127,6 +127,20 @@ struct Args {
     /// `network_id`, otherwise verification fails.
     #[arg(long)]
     network_id: String,
+
+    /// Connections per target. The validator's mempool rate-limits each
+    /// connection (50 intents/s refill, 100 burst), so one connection per
+    /// target caps a process near 50 x targets intents/s; several
+    /// connections lift that cap without more processes.
+    #[arg(long, default_value_t = 1)]
+    conns_per_target: u32,
+
+    /// Sign every intent before the measurement window starts, so the
+    /// generator spends almost no CPU while the validators are measured
+    /// (ML-DSA signing otherwise competes with them on a shared host).
+    /// Ignored with `--continuous`.
+    #[arg(long, default_value_t = false)]
+    presign: bool,
 }
 
 /// Resolve a ML-DSA-65 keypair from the CLI flags. The two accepted
@@ -237,13 +251,6 @@ async fn main() -> anyhow::Result<()> {
         Arc,
     };
 
-    let run_start = Instant::now();
-    let deadline: Option<Instant> = if args.continuous {
-        None
-    } else {
-        Some(run_start + Duration::from_secs(args.duration))
-    };
-
     // CSV header on stdout once, before tasks start.
     println!("client_submitted_ms,tx_hash,target_idx");
 
@@ -251,7 +258,7 @@ async fn main() -> anyhow::Result<()> {
     let report_every = Duration::from_secs(1);
 
     // mpsc writer: one consumer drains rows and prints them to stdout
-    // serially (no interleaving). Producers (one per target task) push
+    // serially (no interleaving). Producers (one per connection task) push
     // (send_ms, tx_hash, target_idx) tuples as each ack arrives.
     let (csv_tx, mut csv_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, [u8; 32], usize)>();
     let writer = tokio::spawn(async move {
@@ -260,31 +267,33 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    // Per-task rate: split aggregate evenly across targets.
+    // Rate split: aggregate -> per target -> per connection.
+    let conns = args.conns_per_target.max(1) as u64;
     let per_target_rate = (args.rate as u64 / targets.len() as u64).max(1);
+    let per_conn_rate = (per_target_rate / conns).max(1);
     // DAG-S29.2: in batched mode, each task fires `batch_size` intents
-    // per roundtrip. The sleep interval scales by batch_size so the
-    // overall TPS still matches `--rate`. With batch_size=100 and
-    // per_target_rate=200, each task does 2 batches/sec (=200 intents/
-    // sec/target × 4 targets = 800 TPS aggregate, RTT-amortised by 100).
+    // per roundtrip; the interval scales so the overall TPS still matches
+    // `--rate`.
     let batch_size = args.batch_size.max(1) as u64;
-    let batches_per_sec = (per_target_rate / batch_size).max(1);
-    let per_target_interval = Duration::from_micros(1_000_000 / batches_per_sec);
-    let per_target_planned = if args.continuous {
+    let per_conn_interval = Duration::from_micros((1_000_000 * batch_size / per_conn_rate).max(1));
+    let presign = args.presign && !args.continuous;
+    let per_conn_planned = if args.continuous {
         u64::MAX
     } else {
-        per_target_rate * args.duration
+        per_conn_rate * args.duration
     };
     eprintln!(
-        "suwappu-loadgen: per-target {} intents/s in batches of {} ({} batches/s/target)",
-        per_target_rate, batch_size, batches_per_sec
+        "suwappu-loadgen: {} conn(s)/target, {} intents/s per connection in batches of {}{}",
+        conns,
+        per_conn_rate,
+        batch_size,
+        if presign { ", pre-signed" } else { "" }
     );
 
     // DAG-S29.1: when --seed is at its default (0), pick a runtime
     // entropy seed so intent hashes don't collide with prior runs'
     // committed events in the (long-lived) validator event log. Each
-    // task gets seed_base + target_idx so the 4 targets still emit
-    // distinct intent sequences within this campaign.
+    // connection gets its own derived seed so every stream is distinct.
     let seed_base = if args.seed == 0 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -298,78 +307,156 @@ async fn main() -> anyhow::Result<()> {
         seed_base, args.seed
     );
 
+    // Every connection task signals `ready` once connected (and, with
+    // --presign, once its whole plan is signed); the window opens when
+    // all have, so signing never overlaps the measurement.
+    let n_tasks = targets.len() * conns as usize;
+    let ready = Arc::new(tokio::sync::Barrier::new(n_tasks + 1));
     let mut task_set = tokio::task::JoinSet::new();
     for (idx, addr) in targets.iter().enumerate() {
-        let addr = *addr;
-        let csv_tx = csv_tx.clone();
-        let aggregate_sent = aggregate_sent.clone();
-        let amount = args.amount;
-        let seed = seed_base.wrapping_add(idx as u64);
-        let interval = per_target_interval;
-        let planned = per_target_planned;
-        let batch = batch_size;
-        let signer_sk = signer_sk.clone();
-        let signer_pk = signer_pk.clone();
-        let network_id = args.network_id.clone();
-        task_set.spawn(async move {
-            let mut client =
-                match LoadGenClient::connect(addr, signer_sk, signer_pk, network_id).await {
-                    Ok(c) => c,
+        for c in 0..conns {
+            let addr = *addr;
+            let csv_tx = csv_tx.clone();
+            let aggregate_sent = aggregate_sent.clone();
+            let ready = ready.clone();
+            let amount = args.amount;
+            let seed = seed_base.wrapping_add((idx as u64) << 32).wrapping_add(c);
+            let interval = per_conn_interval;
+            let planned = per_conn_planned;
+            let batch = batch_size;
+            let duration = args.duration;
+            let continuous = args.continuous;
+            let signer_sk = signer_sk.clone();
+            let signer_pk = signer_pk.clone();
+            let network_id = args.network_id.clone();
+            task_set.spawn(async move {
+                let connect = || {
+                    LoadGenClient::connect(
+                        addr,
+                        signer_sk.clone(),
+                        signer_pk.clone(),
+                        network_id.clone(),
+                    )
+                };
+                let mut client = match connect().await {
+                    Ok(c) => Some(c),
                     Err(e) => {
                         eprintln!("suwappu-loadgen: target {} connect failed: {:#}", idx, e);
-                        return;
+                        None
                     }
                 };
-            let mut rng = StdRng::seed_from_u64(seed);
-            let mut next_send = Instant::now();
-            let mut sent_local: u64 = 0;
-            while sent_local < planned {
-                if let Some(d) = deadline {
-                    if Instant::now() >= d {
-                        break;
-                    }
-                }
-                // Build one batch of `batch_size` intents.
-                let mut intents: Vec<Intent> = Vec::with_capacity(batch as usize);
-                for _ in 0..batch {
-                    if sent_local + intents.len() as u64 >= planned {
-                        break;
-                    }
-                    let from: [u8; 20] = rng.gen();
-                    let to: [u8; 20] = rng.gen();
-                    intents.push(Intent::Transfer { from, to, amount });
-                }
-                if intents.is_empty() {
-                    break;
-                }
-                let n_in_batch = intents.len() as u64;
-                let send_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                match client.submit_batch(intents).await {
-                    Ok(hashes) => {
-                        for hash in &hashes {
-                            let _ = csv_tx.send((send_ms, *hash, idx));
+                let mut rng = StdRng::seed_from_u64(seed);
+                let next_batch = |rng: &mut StdRng, sent: u64| -> Vec<Intent> {
+                    (0..batch)
+                        .take_while(|k| sent + k < planned)
+                        .map(|_| Intent::Transfer {
+                            from: rng.gen(),
+                            to: rng.gen(),
+                            amount,
+                        })
+                        .collect()
+                };
+                // With --presign, build and sign the whole plan now.
+                let mut plan: std::collections::VecDeque<(Vec<Intent>, Vec<Vec<u8>>)> =
+                    std::collections::VecDeque::new();
+                if presign {
+                    if let Some(cl) = client.as_ref() {
+                        let mut planned_sent = 0u64;
+                        loop {
+                            let intents = next_batch(&mut rng, planned_sent);
+                            if intents.is_empty() {
+                                break;
+                            }
+                            planned_sent += intents.len() as u64;
+                            let sigs: Vec<Vec<u8>> = intents
+                                .iter()
+                                .map(|i| cl.sign_intent(i).expect("sign"))
+                                .collect();
+                            plan.push_back((intents, sigs));
                         }
-                        aggregate_sent.fetch_add(hashes.len() as u64, Ordering::Relaxed);
-                        sent_local += n_in_batch;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "suwappu-loadgen: submit_batch failed on target {} ({}): {:#}",
-                            idx, addr, e
-                        );
                     }
                 }
-                next_send += interval;
-                let now = Instant::now();
-                if next_send > now {
-                    tokio::time::sleep(next_send - now).await;
+                // Signing a large plan can outlast the validator's client
+                // idle timeout; start the window on a fresh connection.
+                if presign {
+                    client = connect().await.ok();
                 }
-            }
-        });
+                ready.wait().await;
+                let start = Instant::now();
+                let deadline = (!continuous).then(|| start + Duration::from_secs(duration));
+                let mut next_send = start;
+                let mut sent_local: u64 = 0;
+                while sent_local < planned {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        break;
+                    }
+                    let (intents, sigs) = if presign {
+                        match plan.pop_front() {
+                            Some(p) => (p.0, Some(p.1)),
+                            None => break,
+                        }
+                    } else {
+                        let intents = next_batch(&mut rng, sent_local);
+                        if intents.is_empty() {
+                            break;
+                        }
+                        (intents, None)
+                    };
+                    let n_in_batch = intents.len() as u64;
+                    // A refused batch closes the connection server-side;
+                    // reconnect once per batch rather than silently going
+                    // quiet for the rest of the run.
+                    if client.is_none() {
+                        client = connect().await.ok();
+                    }
+                    if let Some(cl) = client.as_mut() {
+                        let send_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let res = match sigs {
+                            Some(sigs) => cl.submit_signed_batch(intents, sigs).await,
+                            None => cl.submit_batch(intents).await,
+                        };
+                        match res {
+                            Ok(hashes) => {
+                                for hash in &hashes {
+                                    let _ = csv_tx.send((send_ms, *hash, idx));
+                                }
+                                aggregate_sent.fetch_add(hashes.len() as u64, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "suwappu-loadgen: submit_batch failed on target {} ({}): {:#}",
+                                    idx, addr, e
+                                );
+                                // A refusal (the server's `Err` reply) keeps
+                                // the connection; only transport errors
+                                // force a reconnect.
+                                if e.kind() != std::io::ErrorKind::InvalidData {
+                                    client = None;
+                                }
+                            }
+                        }
+                    }
+                    sent_local += n_in_batch;
+                    next_send += interval;
+                    let now = Instant::now();
+                    if next_send > now {
+                        tokio::time::sleep(next_send - now).await;
+                    }
+                }
+            });
+        }
     }
+    ready.wait().await;
+    eprintln!("suwappu-loadgen: window open");
+    let run_start = Instant::now();
+    let deadline: Option<Instant> = if args.continuous {
+        None
+    } else {
+        Some(run_start + Duration::from_secs(args.duration))
+    };
     drop(csv_tx); // close writer once all task clones are dropped
 
     // Reporter task: every second, print the aggregate TPS observed in

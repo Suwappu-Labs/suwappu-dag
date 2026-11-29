@@ -11,6 +11,9 @@
 # Usage:
 #   LABEL=baseline ./scripts/perf/local-sat.sh
 #   LOADGENS=6 RATE_PER=190 DURATION=30 LABEL=x ./scripts/perf/local-sat.sh
+#   LOADGENS=4 CONNS=32 PRESIGN=1 RATE_PER=5000 DURATION=20 LABEL=x ./scripts/perf/local-sat.sh
+#     (several connections per generator lift the per-connection mempool
+#      rate limit; pre-signing keeps generator CPU out of the window)
 #
 # Requires release binaries:
 #   cargo build --release -p suwappu-crypto --bin suwappu-keygen -p suwappu-node --bins
@@ -30,6 +33,10 @@ DURATION=${DURATION:-30}
 BATCH_SIZE=${BATCH_SIZE:-20}
 ROUND_MS=${ROUND_MS:-250}
 LABEL=${LABEL:-run}
+CONNS=${CONNS:-1}
+PRESIGN=${PRESIGN:-0}
+PRESIGN_FLAG=""
+[ "${PRESIGN}" = "1" ] && PRESIGN_FLAG="--presign"
 OUT_DIR=${OUT_DIR:-target/perf-local}
 HISTORY=${HISTORY:-docs/perf/local-history.csv}
 BASE_PORT=${BASE_PORT:-9300}
@@ -60,9 +67,9 @@ for i in 0 1 2 3; do
     echo "bls_secret_key_path = \"${repo_root}/${OUT_DIR}/v${i}/bls.sk\""
     echo "genesis_manifest_path = \"${repo_root}/${OUT_DIR}/genesis.toml\""
     echo "event_log_path = \"${repo_root}/${OUT_DIR}/v${i}/events.ndjson\""
-    echo "max_client_connections = 256"
+    echo "max_client_connections = ${MAX_CONNS:-1024}"
     echo "client_idle_timeout_ms = 30000"
-    echo "client_per_ip_limit = 32"
+    echo "client_per_ip_limit = ${PER_IP_LIMIT:-1024}"
     for j in 0 1 2 3; do
       if [ "$j" != "$i" ]; then
         echo "[[peers]]"
@@ -87,8 +94,6 @@ sleep 6
 cpu_ticks() {  # utime+stime of each node, space separated
   for p in "${pids[@]}"; do awk '{print $14+$15}' "/proc/${p}/stat"; done | paste -sd' '
 }
-cpu_start=$(cpu_ticks)
-t_start=$(date +%s%3N)
 
 targets=""
 for i in 0 1 2 3; do targets+="127.0.0.1:$((BASE_PORT + i * 10 + 1)),"; done
@@ -98,10 +103,19 @@ for k in $(seq 1 "${LOADGENS}"); do
   suwappu-loadgen --targets "${targets}" --rate "${RATE_PER}" --duration "${DURATION}" \
     --batch-size "${BATCH_SIZE}" --seed "$((k * 7919 + $(date +%s)))" \
     --mldsa-secret-key "${OUT_DIR}/v0/mldsa.sk" --mldsa-public-key "${OUT_DIR}/v0/mldsa.pk" \
-    --network-id suwappu-devnet-local \
+    --network-id suwappu-devnet-local --conns-per-target "${CONNS}" ${PRESIGN_FLAG} \
     > "${OUT_DIR}/loadgen/${k}.csv" 2> "${OUT_DIR}/loadgen/${k}.err" &
   lg_pids+=($!)
 done
+# The window opens once every generator has connected (and pre-signed):
+# CPU and time are measured from there, never across the signing.
+for _ in $(seq 1 600); do
+  open=$( (grep -l "window open" "${OUT_DIR}"/loadgen/*.err 2>/dev/null || true) | wc -l)
+  [ "${open}" -ge "${LOADGENS}" ] && break
+  sleep 0.5
+done
+cpu_start=$(cpu_ticks)
+t_start=$(date +%s%3N)
 wait "${lg_pids[@]}" || true
 t_end=$(date +%s%3N)
 cpu_end=$(cpu_ticks)

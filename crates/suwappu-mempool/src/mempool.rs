@@ -237,6 +237,43 @@ impl Mempool {
         Ok(hash)
     }
 
+    /// Whether a batch of `n` intents at `priority` from `peer` could be
+    /// admitted now, decided without taking any token or slot. Ingress
+    /// calls this BEFORE verifying signatures: a validator past its
+    /// capacity otherwise spends an ML-DSA verification on every intent
+    /// it is about to refuse, and at overload that verification starves
+    /// consensus (a 4-validator mesh offered 69k TPS fell from 44k to 16k
+    /// TPS with 1 s rounds). Refuses when the batch would not fit and its
+    /// priority is at or below the floor, or when the peer's bucket holds
+    /// fewer than `n` tokens. `submit` still decides each intent.
+    pub fn precheck(
+        &self,
+        n: usize,
+        priority: u64,
+        peer: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), MempoolError> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.queue.len().saturating_add(n) > self.config.capacity {
+            let floor = inner.queue.keys().next_back().map(|k| k.0 .0).unwrap_or(0);
+            if priority <= floor {
+                return Err(MempoolError::BelowFloor {
+                    given: priority,
+                    floor,
+                    capacity: self.config.capacity,
+                });
+            }
+        }
+        if let Some(label) = peer {
+            if let Some(bucket) = inner.buckets.get_mut(label) {
+                if let Err(retry_after_ms) = bucket.available(n as u64, now_ms) {
+                    return Err(MempoolError::RateLimited { retry_after_ms });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Pop up to `max` highest-priority intents for inclusion in a
     /// block. Drained entries are removed from the mempool; the
     /// daemon owns them from that point on.
@@ -572,6 +609,40 @@ mod tests {
             Err(MempoolError::TooLarge { .. })
         ));
         assert_eq!(mp.stats().size, 0);
+    }
+
+    #[test]
+    fn precheck_refuses_without_consuming() {
+        let mp = mp(3);
+        mp.submit(transfer(1), 0, None, 1).unwrap();
+        mp.submit(transfer(2), 0, None, 1).unwrap();
+        // Room for one more, not two.
+        assert!(mp.precheck(1, 0, None, 1).is_ok());
+        assert!(matches!(
+            mp.precheck(2, 0, None, 1),
+            Err(MempoolError::BelowFloor { .. })
+        ));
+        // A higher priority can still displace the floor.
+        assert!(mp.precheck(2, 5, None, 1).is_ok());
+        assert_eq!(mp.stats().size, 2, "precheck admitted something");
+        // Bucket: tokens are looked at, not taken.
+        let limited = Mempool::new(MempoolConfig {
+            capacity: 100,
+            ttl_ms: 60_000,
+            per_peer_capacity: 2,
+            per_peer_refill_per_sec: 1,
+        });
+        limited
+            .submit(transfer(9), 0, Some("p".into()), 1_000)
+            .unwrap();
+        assert!(limited.precheck(1, 0, Some("p"), 1_000).is_ok());
+        assert!(matches!(
+            limited.precheck(2, 0, Some("p"), 1_000),
+            Err(MempoolError::RateLimited { .. })
+        ));
+        limited
+            .submit(transfer(10), 0, Some("p".into()), 1_000)
+            .unwrap();
     }
 
     #[test]
