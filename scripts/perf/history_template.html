@@ -13,6 +13,7 @@
   --rule: #dfe3e7;
   --grid: #eceff2;
   --series: #2a78d6;
+  --series-2: #eb6834;
   --reverted: #9aa1a9;
   --good: #1f7a3a;
   --font-text: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -21,13 +22,13 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #121416; --panel: #1a1d20; --fg: #eef0f2; --fg-2: #b9c0c7; --muted: #8b939b;
-    --rule: #2c3136; --grid: #23272b; --series: #3987e5; --reverted: #6b737b; --good: #4cb36b;
+    --rule: #2c3136; --grid: #23272b; --series: #3987e5; --series-2: #d95926; --reverted: #6b737b; --good: #4cb36b;
     color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
   --bg: #121416; --panel: #1a1d20; --fg: #eef0f2; --fg-2: #b9c0c7; --muted: #8b939b;
-  --rule: #2c3136; --grid: #23272b; --series: #3987e5; --reverted: #6b737b; --good: #4cb36b;
+  --rule: #2c3136; --grid: #23272b; --series: #3987e5; --series-2: #d95926; --reverted: #6b737b; --good: #4cb36b;
   color-scheme: dark;
 }
 body { background: var(--bg); color: var(--fg); font-family: var(--font-text); font-size: 15px; line-height: 1.5; }
@@ -92,6 +93,19 @@ tr:last-child td { border-bottom: none; }
   </section>
 
   <section>
+    <h2>Throughput ceiling</h2>
+    <p class="note">Committed against offered TPS at 50 ms rounds. With load signed during the window, the generators shared the four cores and set the ceiling. Pre-signed, the mesh commits every intent to about 30k TPS and tops out near 45k, where the validators use the whole host. Past that, an admission precheck sheds load before signature checks, so throughput holds instead of collapsing.</p>
+    <div class="legend"><span><i class="sw" style="background:var(--series)"></i>Pre-signed load, final build</span><span><i class="sw" style="background:var(--series-2)"></i>Signed during the window</span><span><i class="sw" style="border:2px solid var(--series);width:8px;height:8px"></i>Before the admission precheck</span></div>
+    <div class="chart" id="ceiling"></div>
+  </section>
+
+  <section>
+    <h2>40 ms round-trip network</h2>
+    <p class="note">Validator links through a 20 ms one-way relay, 1.5k TPS. On the timer, each round waits for the next tick; responsive rounds close when the quorum arrives (round timer 250 ms, minimum shown), so rounds take network time and latency drops by a fifth to a third.</p>
+    <div class="chart" id="wan"></div>
+  </section>
+
+  <section>
     <h2>Latency follows the round timer</h2>
     <p class="note">Submit-to-commit p50 at 8 loadgens. A commit takes about 2.6 rounds, so the round timer sets the latency floor; shorter rounds cost CPU per round, which is what the loop reduces. The first three bars are the baseline build; the 25 ms bar is the final build, which runs 25 ms rounds for less CPU than the baseline spent at 50 ms.</p>
     <div class="chart" id="lat"></div>
@@ -123,7 +137,7 @@ function stats() {
   const tile = (k, v, sub) => { const d = document.createElement("div"); d.className = "stat"; d.innerHTML = `<div class="k">${k}</div><div class="v">${v}</div><div class="s">${sub}</div>`; box.appendChild(d); };
   tile("CPU per 1k intents, 50 ms rounds", `${fmt(s.current_cpu)} ms<span class="delta">${s.delta_pct}%</span>`, `from ${fmt(s.baseline_cpu)} ms at baseline`);
   tile("p50 latency, 50 ms rounds", `${fmt(s.p50_50ms)} ms`, "submit to first commit");
-  tile("Highest measured throughput", `${fmt(s.peak_tps)} TPS`, `${s.peak_loadgens} loadgens at ${s.peak_round} ms rounds, all committed, p99 ${fmt(s.peak_p99)} ms; loadgen-bound`);
+  tile("Highest measured throughput", `${fmt(s.peak_tps)} TPS`, `pre-signed load at ${s.peak_round} ms rounds, ${s.peak_share}% committed, p99 ${fmt(s.peak_p99)} ms; 4 validators on one 4-core host`);
 }
 
 function dotChart(id, field, opts) {
@@ -154,7 +168,12 @@ function dotChart(id, field, opts) {
   its.forEach((it, i) => {
     const c = it.reverted ? "var(--reverted)" : "var(--series)";
     const name = el("text", { x: x(i), y: H - m.b + 18, "text-anchor": "middle" }, svg); name.textContent = it.n === 0 ? "Baseline" : `It ${it.n}`;
-    const sub = el("text", { x: x(i), y: H - m.b + 34, "text-anchor": "middle", class: "axis-label" }, svg); sub.textContent = it.reverted ? "reverted" : it.n === 0 ? "before the loop" : it.name.toLowerCase();
+    // Iteration names fit under the axis only while there are few; past
+    // that only "reverted" is marked (each dot's tooltip names its run).
+    if (its.length <= 7 || it.reverted) {
+      const sub = el("text", { x: x(i), y: H - m.b + 34, "text-anchor": "middle", class: "axis-label" }, svg);
+      sub.textContent = it.reverted ? "reverted" : it.n === 0 ? "before the loop" : it.name.toLowerCase();
+    }
     it.runs.forEach((r, k) => {
       const cx = x(i) + (k - (it.runs.length - 1) / 2) * Math.min(10, 60 / it.runs.length), cy = y(r[field]);
       if (it.reverted) el("circle", { cx, cy, r: 4.5, fill: "var(--panel)", stroke: c, "stroke-width": 2 }, svg);
@@ -196,6 +215,79 @@ function latChart() {
   el("line", { x1: m.l, x2: W - m.r, y1: y(0), y2: y(0), stroke: "var(--rule)", "stroke-width": 1 }, svg);
 }
 
+function ceilingChart() {
+  const box = document.getElementById("ceiling");
+  const fin = DATA.ceiling_final || [], old = DATA.ceiling_old || [], col = DATA.collapse;
+  if (!fin.length) { box.closest("section").hidden = true; return; }
+  const W = 880, H = 320, m = { l: 64, r: 150, t: 18, b: 44 };
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Committed against offered TPS" }, box);
+  const tip = tooltip(box);
+  const all = [...fin, ...old, ...(col ? [col] : [])];
+  const maxX = niceMax(Math.max(...all.map(p => p.offered)) * 1.02);
+  const maxY = niceMax(Math.max(...all.map(p => p.tps)) * 1.1);
+  const x = v => m.l + v / maxX * (W - m.l - m.r);
+  const y = v => H - m.b - v / maxY * (H - m.t - m.b);
+  for (let k = 0; k <= 4; k++) {
+    const v = k * maxY / 4;
+    el("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: "var(--grid)", "stroke-width": 1 }, svg);
+    const t = el("text", { x: m.l - 8, y: y(v) + 4, "text-anchor": "end", class: "axis-label" }, svg); t.textContent = fmt(v);
+    const xv = k * maxX / 4;
+    const tx = el("text", { x: x(xv), y: H - m.b + 18, "text-anchor": "middle", class: "axis-label" }, svg); tx.textContent = fmt(xv);
+  }
+  const xl = el("text", { x: (m.l + W - m.r) / 2, y: H - 6, "text-anchor": "middle", class: "axis-label" }, svg); xl.textContent = "offered TPS";
+  const lim = Math.min(maxX, maxY);
+  el("line", { x1: x(0), y1: y(0), x2: x(lim), y2: y(lim), stroke: "var(--muted)", "stroke-width": 1, "stroke-dasharray": "4 4" }, svg);
+  const dl = el("text", { x: x(lim) + 6, y: y(lim) + 4, class: "axis-label" }, svg); dl.textContent = "all committed";
+  const series = (pts, color, name) => {
+    el("polyline", { points: pts.map(p => `${x(p.offered)},${y(p.tps)}`).join(" "), fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round" }, svg);
+    pts.forEach(p => {
+      el("circle", { cx: x(p.offered), cy: y(p.tps), r: 4.5, fill: color, stroke: "var(--panel)", "stroke-width": 2 }, svg);
+      hover(svg, tip, x(p.offered), y(p.tps), `${name}<br>offered ${fmt(p.offered)} · committed ${fmt(p.tps)} TPS${p.share !== undefined ? ` (${p.share}%)` : ""}<br>p50 ${fmt(p.p50)} ms · p99 ${fmt(p.p99)} ms`, W);
+    });
+    const last = pts[pts.length - 1];
+    const lbl = el("text", { x: x(last.offered) + 10, y: y(last.tps) + 4, class: "value-label" }, svg); lbl.textContent = `${fmt(last.tps)} TPS`;
+  };
+  if (old.length) series(old, "var(--series-2)", "Signed during the window");
+  series(fin, "var(--series)", "Pre-signed, final build");
+  if (col) {
+    el("circle", { cx: x(col.offered), cy: y(col.tps), r: 4.5, fill: "var(--panel)", stroke: "var(--series)", "stroke-width": 2 }, svg);
+    hover(svg, tip, x(col.offered), y(col.tps), `Before the admission precheck<br>offered ${fmt(col.offered)} · committed ${fmt(col.tps)} TPS<br>rounds ${fmt(col.round_ms)} ms · p50 ${fmt(col.p50)} ms`, W);
+    const cl = el("text", { x: x(col.offered) + 10, y: y(col.tps) + 4, class: "axis-label" }, svg); cl.textContent = `${fmt(col.tps)} TPS, collapsed`;
+  }
+}
+
+function hover(svg, tip, cx, cy, html, W) {
+  const hit = el("circle", { cx, cy, r: 12, class: "hit", tabindex: 0 }, svg);
+  const show = () => { const b = svg.getBoundingClientRect(), sc = b.width / W; tip.show(html, cx * sc + 12, cy * sc + 12); };
+  hit.addEventListener("mouseenter", show); hit.addEventListener("focus", show);
+  hit.addEventListener("mouseleave", tip.hide); hit.addEventListener("blur", tip.hide);
+}
+
+function wanChart() {
+  const box = document.getElementById("wan"), L = DATA.wan || [];
+  if (!L.length) { box.closest("section").hidden = true; return; }
+  const W = 880, H = 230, m = { l: 52, r: 16, t: 22, b: 40 };
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "p50 latency by round driver on a 40 ms RTT network" }, box);
+  const tip = tooltip(box);
+  const maxV = niceMax(Math.max(...L.map(r => r.p50)) * 1.15);
+  const bw = Math.min(56, (W - m.l - m.r) / L.length * 0.5);
+  const x = i => m.l + (i + 0.5) * (W - m.l - m.r) / L.length;
+  const y = v => H - m.b - v / maxV * (H - m.t - m.b);
+  for (let k = 0; k <= 4; k++) {
+    const v = k * maxV / 4;
+    el("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: "var(--grid)", "stroke-width": 1 }, svg);
+    const t = el("text", { x: m.l - 8, y: y(v) + 4, "text-anchor": "end", class: "axis-label" }, svg); t.textContent = fmt(v);
+  }
+  L.forEach((r, i) => {
+    const top = y(r.p50), bottom = y(0), rad = 4, x0 = x(i) - bw / 2;
+    el("path", { d: `M${x0},${bottom} V${top + rad} Q${x0},${top} ${x0 + rad},${top} H${x0 + bw - rad} Q${x0 + bw},${top} ${x0 + bw},${top + rad} V${bottom} Z`, fill: "var(--series)" }, svg);
+    const v = el("text", { x: x(i), y: top - 8, "text-anchor": "middle", class: "value-label" }, svg); v.textContent = `${r.p50} ms`;
+    const nm = el("text", { x: x(i), y: H - m.b + 18, "text-anchor": "middle" }, svg); nm.textContent = r.name;
+    hover(svg, tip, x(i), top + 10, `${r.name}<br>p50 ${r.p50} ms · p99 ${r.p99} ms · rounds ${fmt(r.round_ms, 1)} ms`, W);
+  });
+  el("line", { x1: m.l, x2: W - m.r, y1: y(0), y2: y(0), stroke: "var(--rule)", "stroke-width": 1 }, svg);
+}
+
 function table() {
   const cols = [["label", "Run"], ["sha", "Commit"], ["loadgens", "Loadgens"], ["round_cfg_ms", "Round ms"], ["committed", "Committed"], ["tps", "TPS"], ["p50_ms", "p50 ms"], ["p99_ms", "p99 ms"], ["cpu_ms_per_1k", "CPU ms / 1k"]];
   const t = document.getElementById("runs");
@@ -205,5 +297,5 @@ function table() {
 stats();
 dotChart("cpu", "cpu_ms_per_1k", { aria: "Node CPU per 1k intents by iteration" });
 dotChart("tail", "p99_ms", { aria: "p99 latency per run by iteration", log: true });
-latChart(); table();
+latChart(); ceilingChart(); wanChart(); table();
 </script>

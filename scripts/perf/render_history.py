@@ -47,20 +47,55 @@ def load():
     if final25:
         best = min(final25, key=lambda r: r["p99_ms"])
         latency.append({"round": 25, "p50": best["p50_ms"], "p99": best["p99_ms"], "label": best["label"] + " (final build)"})
-    return rows, iterations, latency
+    def mean_by_label(label):
+        rs = [r for r in rows if r["label"] == label]
+        if not rs:
+            return None
+        return {
+            "label": label,
+            "offered": rs[0]["offered_tps"],
+            "tps": round(statistics.mean(r["tps"] for r in rs), 1),
+            "p50": round(statistics.mean(r["p50_ms"] for r in rs)),
+            "p99": round(statistics.mean(r["p99_ms"] for r in rs)),
+            "share": round(100 * sum(r["committed"] for r in rs) / max(1, sum(r["acked"] for r in rs)), 1),
+            "round_ms": round(statistics.mean(r["round_ms"] for r in rs), 1),
+            "runs": len(rs),
+        }
+
+    ceiling_final = [m for m in (mean_by_label(l) for l in (
+        "presign-14400-50ms", "presign-28800-50ms", "presign-46000-50ms",
+        "presign-overload-69k-precheck-50ms")) if m]
+    ceiling_old = [m for m in (mean_by_label(f"sat-{n}lg-50ms") for n in (32, 48, 64, 96, 128)) if m]
+    collapse_rows = [r for r in rows if r["label"] == "presign-overload-69k-keepopen-50ms"]
+    collapse = None
+    if collapse_rows:
+        c = min(collapse_rows, key=lambda r: r["tps"])
+        collapse = {"label": "before the admission precheck", "offered": c["offered_tps"], "tps": c["tps"],
+                    "p50": c["p50_ms"], "p99": c["p99_ms"], "round_ms": c["round_ms"]}
+    wan = []
+    for label, name in (("wan40-timer50", "Timer 50 ms"), ("wan40-timer25", "Timer 25 ms"),
+                        ("wan40-resp250-min25", "Responsive, min 25 ms"),
+                        ("wan40-resp250-min10", "Responsive, min 10 ms")):
+        m = mean_by_label(label)
+        if m:
+            wan.append(dict(m, name=name))
+    extra = {"ceiling_final": ceiling_final, "ceiling_old": ceiling_old, "collapse": collapse, "wan": wan}
+    return rows, iterations, latency, extra
 
 
 def main():
     out = sys.argv[1]
-    rows, iterations, latency = load()
+    rows, iterations, latency, extra = load()
     kept = [it for it in iterations if not it.get("reverted")]
     baseline, current = kept[0], kept[-1]
+    pre = [r for r in rows if r["label"].startswith("presign-") and r["committed"] >= 0.99 * r["acked"]]
     final = [r for r in rows if r["label"].startswith("final-")]
-    peak = max(final or rows, key=lambda r: r["tps"])
+    peak = max(pre or final or rows, key=lambda r: r["tps"])
     data = {
         "rows": rows,
         "iterations": iterations,
         "latency": latency,
+        **extra,
         "summary": {
             "baseline_cpu": baseline["mean"],
             "current_cpu": current["mean"],
@@ -72,6 +107,7 @@ def main():
             "peak_loadgens": peak["loadgens"],
             "peak_p99": peak["p99_ms"],
             "peak_round": peak["round_cfg_ms"],
+            "peak_share": round(100 * peak["committed"] / max(1, peak["acked"]), 1),
         },
     }
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "history_template.html")) as f:
