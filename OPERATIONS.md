@@ -455,8 +455,7 @@ host, 1.5k TPS):
 |---|---|---|---|---|
 | 40 ms RTT (relay) | `round_ms = 50` | 50.6 ms | 149 ms | 221 ms |
 | 40 ms RTT (relay) | `round_ms = 25` | 37.3 ms | 122 ms | 185 ms |
-| 40 ms RTT (relay) | `round_ms = 250`, `min_round_ms = 10` | 24.2 ms | 95 ms | 145 ms |
-| loopback | `round_ms = 250`, `min_round_ms = 10` | 11.5 ms | 42 ms | 72 ms |
+| 40 ms RTT (relay) | `round_ms = 250`, `min_round_ms = 10`, `gc_depth_rounds = 3000` | 23.7 ms | ~91 ms | ~145 ms |
 
 Shorter rounds cost CPU per round even when idle; keep `round_ms` large
 so the leader timeout (4 x `round_ms`) does not fire on network jitter.

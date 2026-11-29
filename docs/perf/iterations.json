@@ -55,6 +55,16 @@
       "n": 9,
       "name": "RPC index prune",
       "change": "Explorer indices pruned a quarter window at a time instead of on every gc advance; prune_state left the profile, total gain within noise"
+    },
+    {
+      "n": 10,
+      "name": "Sweep stop",
+      "change": "Commit sweep stops at certificates committed under a floor at or below its own (measured at a 3,000-round window; see that chart)"
+    },
+    {
+      "n": 11,
+      "name": "Settled slots",
+      "change": "Commit walk skips rounds whose leader certificate is known committed; the it11 50 ms run uses the full-rate loadgen (1.5k TPS)"
     }
   ]
 }

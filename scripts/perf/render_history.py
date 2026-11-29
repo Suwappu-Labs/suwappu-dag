@@ -79,7 +79,14 @@ def load():
         m = mean_by_label(label)
         if m:
             wan.append(dict(m, name=name))
-    extra = {"ceiling_final": ceiling_final, "ceiling_old": ceiling_old, "collapse": collapse, "wan": wan}
+    bigwin = []
+    for label, name in (("wan40-resp250-min10-gc3000", "Before"), ("it10-sweep-stop-resp-gc3000", "Sweep stop"),
+                        ("it11-settled-slots-resp-gc3000", "Settled slots")):
+        m = mean_by_label(label)
+        if m:
+            m["cpu"] = round(statistics.mean(r["cpu_ms_per_1k"] for r in rows if r["label"] == label), 1)
+            bigwin.append(dict(m, name=name))
+    extra = {"bigwin": bigwin, "ceiling_final": ceiling_final, "ceiling_old": ceiling_old, "collapse": collapse, "wan": wan}
     return rows, iterations, latency, extra
 
 

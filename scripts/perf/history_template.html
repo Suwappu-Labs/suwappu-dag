@@ -93,6 +93,12 @@ tr:last-child td { border-bottom: none; }
   </section>
 
   <section>
+    <h2>Responsive rounds at a 3,000-round window</h2>
+    <p class="note">Node CPU per 1k intents with 10 ms responsive rounds, which require at least 30 s of retention (3,000 rounds), over the 40 ms round-trip relay. The commit path walked the whole window per leader; two exact skips bring it below what the 50 ms timer cost at the default window.</p>
+    <div class="chart" id="bigwin"></div>
+  </section>
+
+  <section>
     <h2>Throughput ceiling</h2>
     <p class="note">Committed against offered TPS at 50 ms rounds. With load signed during the window, the generators shared the four cores and set the ceiling. Pre-signed, the mesh commits every intent to about 30k TPS and tops out near 45k, where the validators use the whole host. Past that, an admission precheck sheds load before signature checks, so throughput holds instead of collapsing.</p>
     <div class="legend"><span><i class="sw" style="background:var(--series)"></i>Pre-signed load, final build</span><span><i class="sw" style="background:var(--series-2)"></i>Signed during the window</span><span><i class="sw" style="border:2px solid var(--series);width:8px;height:8px"></i>Before the admission precheck</span></div>
@@ -288,6 +294,31 @@ function wanChart() {
   el("line", { x1: m.l, x2: W - m.r, y1: y(0), y2: y(0), stroke: "var(--rule)", "stroke-width": 1 }, svg);
 }
 
+function bigwinChart() {
+  const box = document.getElementById("bigwin"), L = DATA.bigwin || [];
+  if (!L.length) { box.closest("section").hidden = true; return; }
+  const W = 880, H = 230, m = { l: 56, r: 16, t: 22, b: 40 };
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Node CPU per 1k intents at a 3,000-round window" }, box);
+  const tip = tooltip(box);
+  const maxV = niceMax(Math.max(...L.map(r => r.cpu)) * 1.15);
+  const bw = Math.min(56, (W - m.l - m.r) / L.length * 0.5);
+  const x = i => m.l + (i + 0.5) * (W - m.l - m.r) / L.length;
+  const y = v => H - m.b - v / maxV * (H - m.t - m.b);
+  for (let k = 0; k <= 4; k++) {
+    const v = k * maxV / 4;
+    el("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: "var(--grid)", "stroke-width": 1 }, svg);
+    const t = el("text", { x: m.l - 8, y: y(v) + 4, "text-anchor": "end", class: "axis-label" }, svg); t.textContent = fmt(v);
+  }
+  L.forEach((r, i) => {
+    const top = y(r.cpu), bottom = y(0), rad = 4, x0 = x(i) - bw / 2;
+    el("path", { d: `M${x0},${bottom} V${top + rad} Q${x0},${top} ${x0 + rad},${top} H${x0 + bw - rad} Q${x0 + bw},${top} ${x0 + bw},${top + rad} V${bottom} Z`, fill: "var(--series)" }, svg);
+    const v = el("text", { x: x(i), y: top - 8, "text-anchor": "middle", class: "value-label" }, svg); v.textContent = `${fmt(r.cpu)} ms`;
+    const nm = el("text", { x: x(i), y: H - m.b + 18, "text-anchor": "middle" }, svg); nm.textContent = r.name;
+    hover(svg, tip, x(i), top + 10, `${r.name}<br>${fmt(r.cpu, 1)} ms CPU per 1k · p50 ${r.p50} ms · p99 ${r.p99} ms`, W);
+  });
+  el("line", { x1: m.l, x2: W - m.r, y1: y(0), y2: y(0), stroke: "var(--rule)", "stroke-width": 1 }, svg);
+}
+
 function table() {
   const cols = [["label", "Run"], ["sha", "Commit"], ["loadgens", "Loadgens"], ["round_cfg_ms", "Round ms"], ["committed", "Committed"], ["tps", "TPS"], ["p50_ms", "p50 ms"], ["p99_ms", "p99 ms"], ["cpu_ms_per_1k", "CPU ms / 1k"]];
   const t = document.getElementById("runs");
@@ -297,5 +328,5 @@ function table() {
 stats();
 dotChart("cpu", "cpu_ms_per_1k", { aria: "Node CPU per 1k intents by iteration" });
 dotChart("tail", "p99_ms", { aria: "p99 latency per run by iteration", log: true });
-latChart(); ceilingChart(); wanChart(); table();
+latChart(); ceilingChart(); wanChart(); bigwinChart(); table();
 </script>
