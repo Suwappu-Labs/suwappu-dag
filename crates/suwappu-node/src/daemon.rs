@@ -991,6 +991,7 @@ impl Daemon {
         let round_ms = cfg.round_ms;
         let min_round_ms = cfg.min_round_ms.unwrap_or(round_ms).min(round_ms);
         validate_manifest(&manifest)?;
+        validate_round_pacing(cfg.min_round_ms, round_ms, &manifest)?;
 
         let (log, log_task) = EventLog::start(&cfg.event_log_path).await?;
         let wire = Wire::start(WireConfig {
@@ -3355,9 +3356,6 @@ async fn handle_snapshot_chunk(
         c
     };
     install_snapshot(state, snap.clone(), false).await;
-    // Certificates admitted around the install may already decide slots;
-    // walk now rather than wait for the next message.
-    state.commit_notify.notify_one();
     {
         let mut inner = state.inner.lock().await;
         inner.needs_snapshot = false;
@@ -3384,6 +3382,10 @@ async fn handle_snapshot_chunk(
         inner.checkpoint_snapshot = Some(arc.clone());
         inner.served_snapshot = Some(arc);
     }
+    // Certificates admitted around the install may already decide slots;
+    // walk now (after the cleanup above, so the walk cannot race it)
+    // rather than wait for the next message.
+    state.commit_notify.notify_one();
     if let Some(dir) = state.data_dir.clone() {
         let s2 = snap.clone();
         let _ = tokio::task::spawn_blocking(move || crate::store::write_snapshot(&dir, &s2)).await;
@@ -3541,6 +3543,18 @@ fn verify_served_snapshot(
         .iter()
         .map(|b| (b.cert_hash, (b.payload_digest, b.author, b.round)))
         .collect();
+    // Tombstones are not bound by `snapshot_root`: a lying server could
+    // list a live certificate as pruned so that it is refused for ever
+    // here while its children are admitted (responsive-rounds review L1).
+    // A tombstone is never also a live certificate.
+    let tombstoned: HashSet<CertHash> = snap.tombstones.iter().map(|(h, _)| *h).collect();
+    if snap
+        .dag_certs
+        .iter()
+        .any(|c| tombstoned.contains(&c.hash()))
+    {
+        return Err("tombstone names a live certificate");
+    }
     for c in &snap.dag_certs {
         if block_headers.get(&c.hash()) != Some(&cert_header(c)) {
             return Err("certificate without its block");
@@ -5885,6 +5899,54 @@ pub fn validate_manifest(manifest: &GenesisManifest) -> anyhow::Result<()> {
              with no committed leader would defer the commit walk for ever (IQ-010 D4)",
             manifest.rounds_per_epoch,
             MIN_ROUNDS_PER_EPOCH
+        ));
+    }
+    Ok(())
+}
+
+/// Shortest proposal interval responsive rounds may use. Forward backfill
+/// pulls at most ~128 rounds per second; a mesh faster than that could
+/// never be caught up by a lagging or restarting node.
+pub const MIN_RESPONSIVE_ROUND_MS: u64 = 10;
+
+/// Wall-clock floor on the retention window when rounds are responsive.
+/// Retention, the joiner's snapshot budget and the RPC index tail are
+/// counted in rounds; at `min_round_ms` they shrink to rounds x that
+/// interval, and below this a restarting validator or a joiner falls
+/// behind the gc round faster than it can fetch and install a snapshot
+/// (responsive-rounds review M1). The default timer configuration has
+/// 256 x 250 ms = 64 s.
+pub const MIN_RETENTION_WINDOW_MS: u64 = 30_000;
+
+/// Node-config constraints on responsive rounds, checked against the
+/// manifest's rounds-denominated windows. A no-op unless `min_round_ms`
+/// is set below `round_ms`.
+pub fn validate_round_pacing(
+    min_round_ms: Option<u64>,
+    round_ms: u64,
+    manifest: &GenesisManifest,
+) -> anyhow::Result<()> {
+    let Some(min) = min_round_ms else {
+        return Ok(());
+    };
+    if min >= round_ms {
+        return Ok(());
+    }
+    if min < MIN_RESPONSIVE_ROUND_MS {
+        return Err(anyhow::anyhow!(
+            "node config: min_round_ms ({min}) must be at least {MIN_RESPONSIVE_ROUND_MS}: \
+             a faster mesh outruns forward backfill and no lagging node could catch up"
+        ));
+    }
+    let window_ms = manifest.gc_depth_rounds.max(1).saturating_mul(min);
+    if window_ms < MIN_RETENTION_WINDOW_MS {
+        let needed = MIN_RETENTION_WINDOW_MS.div_ceil(min);
+        return Err(anyhow::anyhow!(
+            "node config: min_round_ms ({min}) with the manifest's gc_depth_rounds ({}) \
+             keeps only {window_ms} ms of history; at least {MIN_RETENTION_WINDOW_MS} ms is \
+             needed for a restarting or joining validator to catch up. Raise \
+             gc_depth_rounds to at least {needed} (mesh-wide, in genesis) or min_round_ms",
+            manifest.gc_depth_rounds
         ));
     }
     Ok(())
@@ -8249,6 +8311,167 @@ mod tests {
                 "nodes committed different sets up to round {bound}"
             );
         }
+        // Order, not only membership: at every frontier two nodes both
+        // reach, their state roots agree (a reordered commit sequence would
+        // diverge the substrate).
+        let mut seen: HashMap<u64, ([u8; 32], usize)> = HashMap::new();
+        let mut shared = 0usize;
+        for _ in 0..40 {
+            for (i, d) in daemons.iter().enumerate() {
+                let _walk = d.state.commit_lock.lock().await;
+                let inner = d.state.inner.lock().await;
+                if let Some(f) = inner.last_committed_leader_round {
+                    let root = inner.substrate.state_root();
+                    match seen.get(&f) {
+                        Some((r, who)) if *who != i => {
+                            assert_eq!(*r, root, "state roots differ at frontier {f}");
+                            shared += 1;
+                        }
+                        None => {
+                            seen.insert(f, (root, i));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(shared > 0, "no frontier was observed on two nodes");
+    }
+
+    /// Responsive-rounds review M1: a validator joining a 10 ms-round mesh
+    /// catches up by forward backfill (the mesh stays under backfill's
+    /// pull rate) and agrees with the seeds' state roots; and a pacing that
+    /// would keep less than `MIN_RETENTION_WINDOW_MS` of history, or run
+    /// faster than `MIN_RESPONSIVE_ROUND_MS`, is refused at startup.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn joiner_catches_up_with_a_responsive_mesh() {
+        let _serial = mesh_serial().await;
+        let n = 4u32;
+        let base_port: u16 = 25_500;
+        let keypairs: Vec<(
+            suwappu_crypto::mldsa::PublicKey,
+            suwappu_crypto::mldsa::SecretKey,
+        )> = (0..=n).map(|_| suwappu_crypto::mldsa::keypair()).collect();
+        let manifest = GenesisManifest {
+            network_id: "test-responsive-joiner".into(),
+            validators: (0..n)
+                .map(|i| GenesisValidator {
+                    authority_id: i,
+                    label: format!("v{}", i),
+                    mldsa_public_key_hex: hex::encode(keypairs[i as usize].0.as_bytes()),
+                    bls_public_key_hex: "00".into(),
+                    validator_stake_suwappu: 150_000,
+                    authority_stake_suwappu: 150_000,
+                })
+                .collect(),
+            corridors: Vec::new(),
+            prebalances: Vec::new(),
+            rounds_per_epoch: 1024,
+            gc_depth_rounds: 3_000,
+            checkpoint_cadence_rounds: 64,
+        };
+        // Startup refusals first (no network needed).
+        assert!(validate_round_pacing(Some(10), 250, &manifest).is_ok());
+        assert!(validate_round_pacing(None, 250, &manifest).is_ok());
+        assert!(
+            validate_round_pacing(Some(250), 250, &manifest).is_ok(),
+            "clamped: timer only"
+        );
+        assert!(
+            validate_round_pacing(Some(5), 250, &manifest).is_err(),
+            "below the floor"
+        );
+        let short = GenesisManifest {
+            gc_depth_rounds: 256,
+            ..manifest.clone()
+        };
+        let err = validate_round_pacing(Some(10), 250, &short)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at least 3000"), "unhelpful refusal: {err}");
+
+        let cfg_for = |i: u32| -> NodeConfig {
+            let peers: Vec<Peer> = (0..n)
+                .filter(|j| *j != i)
+                .map(|j| Peer {
+                    id: format!("v{}", j),
+                    addr: format!("127.0.0.1:{}", base_port + j as u16)
+                        .parse::<SocketAddr>()
+                        .unwrap(),
+                })
+                .collect();
+            NodeConfig {
+                self_id: format!("v{}", i),
+                authority_id: i,
+                listen: format!("127.0.0.1:{}", base_port + i as u16)
+                    .parse::<SocketAddr>()
+                    .unwrap(),
+                client_listen: format!("127.0.0.1:{}", base_port + 100 + i as u16)
+                    .parse::<SocketAddr>()
+                    .unwrap(),
+                rpc_listen: None,
+                peers,
+                allow_post_genesis_join: i == n,
+                round_ms: 250,
+                min_round_ms: Some(10),
+                checkpoint_cadence_rounds: 1,
+                mldsa_secret_key_path: write_mldsa_key_file(&keypairs[i as usize].1),
+                bls_secret_key_path: "/dev/null".into(),
+                genesis_manifest_path: "/dev/null".into(),
+                event_log_path: std::env::temp_dir()
+                    .join(format!("suwappu-daemon-responsive-joiner-v{}.ndjson", i)),
+                max_client_connections: 256,
+                client_idle_timeout_ms: 30_000,
+                client_per_ip_limit: 8,
+                rpc_per_ip_capacity: 60,
+                rpc_per_ip_refill_per_sec: 10,
+                bridge_oracle_address: None,
+                bridge_network_id: None,
+                metrics_listen: None,
+                data_dir: None,
+                store_fsync: false,
+            }
+        };
+        let mut seeds = Vec::new();
+        for i in 0..n {
+            seeds.push(Daemon::start(cfg_for(i), manifest.clone()).await.unwrap());
+        }
+        // The mesh is well over a hundred rounds ahead when the joiner starts.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let joiner = Daemon::start(cfg_for(n), manifest.clone()).await.unwrap();
+        let mut history: HashMap<u64, [u8; 32]> = HashMap::new();
+        let mut agreed = None;
+        for _ in 0..400 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            for d in &seeds {
+                let _walk = d.state.commit_lock.lock().await;
+                let inner = d.state.inner.lock().await;
+                if let Some(f) = inner.last_committed_leader_round {
+                    history.insert(f, inner.substrate.state_root());
+                }
+            }
+            let (jf, jr) = {
+                let _walk = joiner.state.commit_lock.lock().await;
+                let inner = joiner.state.inner.lock().await;
+                (
+                    inner.last_committed_leader_round,
+                    inner.substrate.state_root(),
+                )
+            };
+            let seed_tip = history.keys().max().copied().unwrap_or(0);
+            if let Some(f) = jf {
+                if let Some(root) = history.get(&f) {
+                    assert_eq!(*root, jr, "joiner root differs at frontier {f}");
+                    if f + 40 >= seed_tip {
+                        agreed = Some(f);
+                        break;
+                    }
+                }
+            }
+        }
+        let jf = agreed.expect("joiner never caught up with the responsive mesh");
+        assert!(jf > 100, "joiner frontier {jf} is not past the start lead");
     }
 
     /// IQ-010 D3, the `/goal` B2 equivocation fault: one of four

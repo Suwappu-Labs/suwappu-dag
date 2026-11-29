@@ -403,9 +403,9 @@ async fn main() -> anyhow::Result<()> {
                         (intents, None)
                     };
                     let n_in_batch = intents.len() as u64;
-                    // A refused batch closes the connection server-side;
-                    // reconnect once per batch rather than silently going
-                    // quiet for the rest of the run.
+                    // After a transport error, reconnect once per batch
+                    // rather than going quiet for the rest of the run (a
+                    // refused batch keeps its connection).
                     if client.is_none() {
                         client = connect().await.ok();
                     }

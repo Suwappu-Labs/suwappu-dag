@@ -15,7 +15,8 @@
 #     (several connections per generator lift the per-connection mempool
 #      rate limit; pre-signing keeps generator CPU out of the window)
 #   WAN_DELAY_MS=20 ...   validator links through a 20 ms one-way relay
-#   MIN_ROUND_MS=10 ...   responsive rounds (node config min_round_ms)
+#   MIN_ROUND_MS=10 GC_DEPTH=3000 ...   responsive rounds (min_round_ms;
+#                                       needs >= 30 s of retention)
 #
 # Requires release binaries:
 #   cargo build --release -p suwappu-crypto --bin suwappu-keygen -p suwappu-node --bins
@@ -56,6 +57,12 @@ export PATH="${repo_root}/target/release:${PATH}"
 rm -rf "${OUT_DIR}"
 python3 scripts/gen-devnet-genesis.py --num-nodes 4 --out-dir "${OUT_DIR}" > /dev/null 2>&1
 mkdir -p "${OUT_DIR}/logs" "${OUT_DIR}/loadgen"
+# Responsive rounds need a retention window of at least 30 s in wall-clock
+# time (the node refuses to start otherwise): GC_DEPTH sets the manifest's
+# gc_depth_rounds, e.g. 3000 for MIN_ROUND_MS=10.
+if [ -n "${GC_DEPTH:-}" ]; then
+  sed -i "1i gc_depth_rounds = ${GC_DEPTH}" "${OUT_DIR}/genesis.toml"
+fi
 
 for i in 0 1 2 3; do
   base=$((BASE_PORT + i * 10))

@@ -265,8 +265,13 @@ impl Mempool {
             }
         }
         if let Some(label) = peer {
+            // A bucket never holds more than its capacity, so a batch larger
+            // than that is judged on a full bucket (and `submit` admits its
+            // prefix) rather than refused for ever with a retry hint that
+            // could never come true (responsive-rounds review L2).
+            let want = (n as u64).min(self.config.per_peer_capacity);
             if let Some(bucket) = inner.buckets.get_mut(label) {
-                if let Err(retry_after_ms) = bucket.available(n as u64, now_ms) {
+                if let Err(retry_after_ms) = bucket.available(want, now_ms) {
                     return Err(MempoolError::RateLimited { retry_after_ms });
                 }
             }

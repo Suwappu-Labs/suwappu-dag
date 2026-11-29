@@ -460,10 +460,16 @@ host, 1.5k TPS):
 
 Shorter rounds cost CPU per round even when idle; keep `round_ms` large
 so the leader timeout (4 x `round_ms`) does not fire on network jitter.
-Use the same values on every validator. All rounds-denominated windows
-(`gc_depth_rounds`, `rounds_per_epoch`, checkpoint cadence) shrink in
-wall-clock time as rounds get faster: re-check them against the expected
-round time before lowering `min_round_ms` on a live network.
+Use the same values on every validator.
+
+Rounds-denominated windows shrink in wall-clock time as rounds get
+faster. The node therefore refuses to start when `min_round_ms` is below
+10 ms (forward backfill could not keep up) or when
+`gc_depth_rounds x min_round_ms` is under 30 s (a restarting or joining
+validator could not catch up). Raise `gc_depth_rounds` in genesis
+(mesh-wide) to match: 3,000 for 10 ms, 1,200 for 25 ms. Also re-check
+`rounds_per_epoch` and `checkpoint_cadence_rounds` against the expected
+round time: each checkpoint writes a snapshot.
 
 ## 8. Snapshot + restore
 
