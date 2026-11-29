@@ -7,6 +7,11 @@
 //!   for every pair of held certificates.
 //! - `indirect_rule_unchanged` — `decide_slot_for` over the same DAGs
 //!   equals a reference that uses the full causal history, for every slot.
+//! - `sweep_stopping_at_settled_commits_is_exact` — simulating a commit
+//!   sequence (leaders in any order, late flips included, floors as the
+//!   daemon derives them), a sweep that stops at certificates committed
+//!   under a floor at or below its own returns exactly the uncommitted
+//!   certificates the full sweep would.
 //! - `history_order_matches_lookup_sort` — `causal_history` and
 //!   `causal_history_bounded` return exactly the (round, author, hash)
 //!   order of a comparator-time-lookup sort (the pre-perf-loop code).
@@ -16,8 +21,9 @@
 
 use proptest::prelude::*;
 use suwappu_consensus::{
-    causal_history, causal_history_bounded, cert_at, decide_slot_for, reaches,
-    try_direct_decide_for, CertHash, Certificate, Committee, DagStore, LeaderStatus, Round,
+    causal_history, causal_history_bounded, causal_history_bounded_until, cert_at, decide_slot_for,
+    reaches, try_direct_decide_for, CertHash, Certificate, Committee, DagStore, LeaderStatus,
+    Round,
 };
 
 /// `n` authors, `rounds` rounds. Each slot is omitted with its omit bit;
@@ -206,6 +212,43 @@ proptest! {
                 .filter(|h| floor.map_or(true, |f| dag.get(h).expect("held").round > f))
                 .collect();
             prop_assert_eq!(bounded, expected);
+        }
+    }
+
+    #[test]
+    fn sweep_stopping_at_settled_commits_is_exact(
+        n in 4usize..=6,
+        rounds in 4u64..=14,
+        omit in any::<u64>(),
+        masks in proptest::collection::vec(any::<u8>(), 1..32),
+        seed in any::<u8>(),
+        order in proptest::collection::vec(any::<u16>(), 1..12),
+        depth in 1u64..8,
+    ) {
+        use std::collections::HashMap;
+        let certs = build_sparse(n, rounds, omit, &masks, seed);
+        let dag = store(&certs, None);
+        // committed hash -> floor of the sweep that committed it
+        let mut committed: HashMap<CertHash, Option<Round>> = HashMap::new();
+        for pick in order {
+            let leader = &certs[pick as usize % certs.len()];
+            let lh = leader.hash();
+            let floor = leader.round.checked_sub(depth);
+            let full: Vec<CertHash> = causal_history_bounded(&dag, lh, floor)
+                .into_iter()
+                .filter(|h| !committed.contains_key(h))
+                .collect();
+            let fast: Vec<CertHash> = causal_history_bounded_until(&dag, lh, floor, |h| {
+                committed.get(h).is_some_and(|f| *f <= floor)
+            })
+            .into_iter()
+            .filter(|h| !committed.contains_key(h))
+            .collect();
+            prop_assert_eq!(&fast, &full);
+            // Commit the sweep in order, recording its floor.
+            for h in full {
+                committed.insert(h, floor);
+            }
         }
     }
 }

@@ -24,7 +24,7 @@ use std::{
 
 use suwappu_authority::{AuthorityMember, AuthorityRegistry};
 use suwappu_consensus::{
-    causal_history_bounded,
+    causal_history_bounded_until,
     cert::{CertHash, Certificate, Round},
     commit::{cert_at, quorum_threshold},
     commit_floor,
@@ -87,6 +87,12 @@ pub(crate) struct State {
     pub(crate) votes: parking_lot::Mutex<HashMap<CertHash, Vec<Vote>>>,
     pub(crate) blocks: parking_lot::Mutex<HashMap<CertHash, BlockPayload>>,
     pub(crate) committed: parking_lot::Mutex<HashSet<CertHash>>,
+    /// Floor of the sweep that committed each certificate (`None`: no
+    /// floor). Absent for marks restored by recovery or snapshot install,
+    /// which are then never skipped. Lets a later sweep stop at a
+    /// certificate whose floor is at or below its own
+    /// (`causal_history_bounded_until`). Taken after `committed`.
+    pub(crate) commit_floors: parking_lot::Mutex<HashMap<CertHash, Option<Round>>>,
     /// Serialises the commit walk (`try_commit`) and every snapshot
     /// capture. In production one commit-walker task runs `try_commit`
     /// (woken through `commit_notify`); tests and snapshot paths also take
@@ -504,6 +510,15 @@ pub(crate) struct StateInner {
     /// Equivocation detection O(1) per insert instead of O(dag)
     /// per try_commit.
     pub(crate) seen_at: BTreeMap<(AuthorityId, Round), CertHash>,
+    /// Rounds whose slot leader certificate (`cert_at(round, leader)`) is
+    /// known committed. A slot's answer can only change when a certificate
+    /// is admitted at that round (an equivocating twin with a smaller
+    /// hash), so admission clears the round, as do pruning and snapshot
+    /// install. The commit walk skips these rounds without a lock or a
+    /// DAG scan; over a 3,000-round window that per-slot check was the
+    /// walk's dominant cost (perf loop). A walk works from a snapshot, so a
+    /// round cleared mid-walk is re-decided by the walk its admission woke.
+    pub(crate) settled_slots: BTreeSet<Round>,
     /// Equivocations detected at insertion time. The round driver drains
     /// this queue into `Intent::EquivocationEvidence` in this node's next
     /// block (IQ-010 D3); the ejection itself happens when the committed
@@ -780,6 +795,7 @@ impl State {
             votes: parking_lot::Mutex::new(HashMap::new()),
             blocks: parking_lot::Mutex::new(HashMap::new()),
             committed: parking_lot::Mutex::new(HashSet::new()),
+            commit_floors: parking_lot::Mutex::new(HashMap::new()),
             commit_lock: tokio::sync::Mutex::new(()),
             commit_notify: tokio::sync::Notify::new(),
             round_notify: tokio::sync::Notify::new(),
@@ -843,6 +859,7 @@ impl State {
                 },
                 pending_governance: Vec::new(),
                 seen_at: BTreeMap::new(),
+                settled_slots: BTreeSet::new(),
                 detected_equivocations: Vec::new(),
                 evidence_emitted: BTreeSet::new(),
                 blocks_by_round: BTreeMap::new(),
@@ -2485,6 +2502,7 @@ async fn ingest_cert(
                     // changes on this node's observation. Activation is a
                     // function of the commit sequence (`apply_commit` marks
                     // the author live-proven; the boundary drain activates).
+                    inner.settled_slots.remove(&round);
                     // DAG-S30.1: incremental equivocation detection.
                     let key = (c.author, round);
                     match inner.seen_at.get(&key).copied() {
@@ -3718,6 +3736,7 @@ async fn install_snapshot(state: &State, snap: StateSnapshot, own: bool) {
     inner.live_proven = snap.live_proven;
     inner.retired = snap.retired;
     inner.seen_at = seen_at;
+    inner.settled_slots.clear();
     inner.detected_equivocations = detected;
     inner.gc_round = snap.gc_round;
     inner.last_committed_leader_round = if snap.has_committed {
@@ -4104,8 +4123,10 @@ async fn prune_state(
     }
     {
         let mut committed = state.committed.lock();
+        let mut floors = state.commit_floors.lock();
         for h in &report.evicted {
             committed.remove(h);
+            floors.remove(h);
         }
     }
 
@@ -4119,6 +4140,7 @@ async fn prune_state(
             let dag = state.dag.read().await;
             inner.gc_round = Some(gc_round);
             inner.seen_at.retain(|(_, r), _| *r > gc_round);
+            inner.settled_slots.retain(|r| *r > gc_round);
             inner.evidence_emitted.retain(|(_, r)| *r > gc_round);
             inner.detected_equivocations.retain(|p| p.round > gc_round);
             inner.retired.retain(|_, (_, until)| *until > gc_round);
@@ -4845,14 +4867,17 @@ async fn try_commit(
     // so a boundary crossed by a commit inside this walk decides the next
     // slot with the new committee on every node, however the walk is
     // chunked.
-    let (gc_depth, local_gc_round, mut last_leader_round) = {
+    let (gc_depth, local_gc_round, mut last_leader_round, settled) = {
         let inner = state.inner.lock().await;
         (
             inner.gc_depth,
             inner.gc_round,
             inner.last_committed_leader_round,
+            inner.settled_slots.clone(),
         )
     };
+    // (round, certificates held at that round when it was found settled)
+    let mut newly_settled: Vec<(Round, usize)> = Vec::new();
     // IQ-008 D3: the DAG holds only rounds above the gc round, so this
     // walk is O(gc_depth) per pass instead of O(chain age).
     let candidate_rounds: BTreeSet<u64> = {
@@ -4872,6 +4897,9 @@ async fn try_commit(
         // already dropped them; this guard covers the window between a
         // gc-round advance and the prune that follows it.
         if is_obsolete(round, local_gc_round) {
+            continue;
+        }
+        if settled.contains(&round) {
             continue;
         }
         // IQ-010 D4: the slot is decided under the committee pinned to its
@@ -4907,6 +4935,7 @@ async fn try_commit(
                 .and_then(|a| cert_at(&dag, round, a))
                 .is_some_and(|h| state.committed.lock().contains(&h));
             if leader_done {
+                newly_settled.push((round, dag.round_hashes(round).len()));
                 None
             } else {
                 Some(decide_slot_for(&dag, round, &committee))
@@ -5031,7 +5060,13 @@ async fn try_commit(
         };
         let history = {
             let dag = state.dag.read().await;
-            causal_history_bounded(&dag, leader_hash, floor)
+            causal_history_bounded_until(&dag, leader_hash, floor, |h| {
+                state
+                    .commit_floors
+                    .lock()
+                    .get(h)
+                    .is_some_and(|committed_floor| *committed_floor <= floor)
+            })
         };
         for h in history {
             if state.committed.lock().contains(&h) {
@@ -5090,6 +5125,7 @@ async fn try_commit(
             if !state.committed.lock().insert(h) {
                 continue;
             }
+            state.commit_floors.lock().insert(h, floor);
             // No longer waiting on this block.
             state.inner.lock().await.needed_blocks.remove(&h);
             apply_commit(state, h, cert, block, round, self_label, log, true).await;
@@ -5105,6 +5141,21 @@ async fn try_commit(
             };
             if at_boundary {
                 emit_checkpoint(state, round, self_label, log, outbound).await;
+            }
+        }
+    }
+
+    // Record the rounds found settled. A certificate admitted at one of
+    // them since the check (it would have cleared the mark) changes the
+    // round's count; such a round is left for the walk that admission woke.
+    // Canonical order: inner, then dag.
+    if !newly_settled.is_empty() {
+        let mut inner = state.inner.lock().await;
+        let dag = state.dag.read().await;
+        let gc = inner.gc_round;
+        for (round, held) in newly_settled {
+            if !is_obsolete(round, gc) && dag.round_hashes(round).len() == held {
+                inner.settled_slots.insert(round);
             }
         }
     }

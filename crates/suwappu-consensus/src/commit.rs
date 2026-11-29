@@ -475,6 +475,57 @@ pub fn causal_history_bounded(
     sorted_by_round_author_hash(dag, seen.into_iter())
 }
 
+/// [`causal_history_bounded`] minus the certificates `stop` names and
+/// everything reachable only through them; `start` itself is never
+/// stopped. Same `(round, author, hash)` order.
+///
+/// The commit sweep uses it to stop at certificates it may skip: one
+/// already committed by an earlier sweep whose floor was at or below this
+/// sweep's. That sweep committed every ancestor above its floor first, so
+/// every ancestor above this floor is committed too, and any certificate
+/// this sweep still has to commit is reachable by a path avoiding it (a
+/// path through it would make that certificate such an ancestor). Over a
+/// window of thousands of rounds the sweep otherwise re-walks the whole
+/// committed history for every leader (perf loop: 57% of node CPU at a
+/// 3,000-round window). The caller filters committed certificates either
+/// way; `proptest_reachability.rs` checks the uncommitted output is equal.
+pub fn causal_history_bounded_until(
+    dag: &DagStore,
+    start: CertHash,
+    floor: Option<Round>,
+    mut stop: impl FnMut(&CertHash) -> bool,
+) -> Vec<CertHash> {
+    let above_floor = |round: Round| match floor {
+        Some(f) => round > f,
+        None => true,
+    };
+    let mut seen: HashSet<CertHash> = HashSet::new();
+    let mut out: Vec<CertHash> = Vec::new();
+    let mut queue: VecDeque<CertHash> = VecDeque::new();
+    queue.push_back(start);
+    while let Some(h) = queue.pop_front() {
+        if !seen.insert(h) {
+            continue;
+        }
+        let Some(c) = dag.get(&h) else {
+            continue;
+        };
+        if !above_floor(c.round) {
+            continue;
+        }
+        if h != start && stop(&h) {
+            continue;
+        }
+        out.push(h);
+        for p in &c.parents {
+            if !seen.contains(p) {
+                queue.push_back(*p);
+            }
+        }
+    }
+    sorted_by_round_author_hash(dag, out.into_iter())
+}
+
 /// Run the DagBft-C commit rule (direct + indirect) across every
 /// round of the DAG and return the finalized linear history.
 ///
