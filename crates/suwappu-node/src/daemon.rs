@@ -4856,6 +4856,42 @@ fn wire_msg_kind(msg: &WireMessage) -> &'static str {
     }
 }
 
+/// The commit walk's skip over a run of settled rounds, starting at
+/// `round` (a candidate with a settled mark). Consumes `rounds` (the
+/// walk's remaining candidates, ascending) while each round is obsolete
+/// under `gc` or its settled count equals its live count in `sizes`
+/// (`DagStore::round_sizes_from(round)`; a round absent there holds 0).
+/// Returns the first round that must be decided, or `None` once the
+/// candidates run out. Merging the three ascending sequences costs one
+/// iterator step per round, no lookups (perf loop, iteration 11).
+fn skip_settled_run(
+    mut round: Round,
+    rounds: &mut impl Iterator<Item = Round>,
+    settled: &BTreeMap<Round, usize>,
+    sizes: impl Iterator<Item = (Round, usize)>,
+    gc: Option<Round>,
+) -> Option<Round> {
+    let mut marks = settled.range(round..).peekable();
+    let mut sizes = sizes.peekable();
+    loop {
+        while marks.peek().is_some_and(|(r, _)| **r < round) {
+            marks.next();
+        }
+        while sizes.peek().is_some_and(|(r, _)| *r < round) {
+            sizes.next();
+        }
+        let held = marks.peek().filter(|(r, _)| **r == round).map(|(_, n)| **n);
+        let live = sizes
+            .peek()
+            .filter(|(r, _)| *r == round)
+            .map_or(0, |(_, n)| *n);
+        if !is_obsolete(round, gc) && held != Some(live) {
+            return Some(round);
+        }
+        round = rounds.next()?;
+    }
+}
+
 async fn try_commit(
     state: &State,
     self_label: &str,
@@ -4913,28 +4949,13 @@ async fn try_commit(
         if settled.contains_key(&round) {
             let resume = {
                 let dag = state.dag.read().await;
-                let mut marks = settled.range(round..).peekable();
-                let mut sizes = dag.round_sizes_from(round).peekable();
-                loop {
-                    while marks.peek().is_some_and(|(r, _)| **r < round) {
-                        marks.next();
-                    }
-                    while sizes.peek().is_some_and(|(r, _)| *r < round) {
-                        sizes.next();
-                    }
-                    let held = marks.peek().filter(|(r, _)| **r == round).map(|(_, n)| **n);
-                    let live = sizes
-                        .peek()
-                        .filter(|(r, _)| *r == round)
-                        .map_or(0, |(_, n)| *n);
-                    if !is_obsolete(round, local_gc_round) && held != Some(live) {
-                        break Some(round);
-                    }
-                    match rounds.next() {
-                        Some(next) => round = next,
-                        None => break None,
-                    }
-                }
+                skip_settled_run(
+                    round,
+                    &mut rounds,
+                    &settled,
+                    dag.round_sizes_from(round),
+                    local_gc_round,
+                )
             };
             match resume {
                 Some(r) => round = r,
@@ -6605,9 +6626,6 @@ async fn run_round_driver(
                 inner.max_observed_round = target_round;
             }
             inner.blocks_by_round.insert(target_round, cert_hash);
-            // Admission drops the settled mark (the count check covers
-            // this too; kept so every admission path clears it).
-            inner.settled_slots.remove(&target_round);
             for (idx, tx_hash) in intent_hash_bytes.iter().enumerate() {
                 inner
                     .tx_to_block
@@ -6633,6 +6651,11 @@ async fn run_round_driver(
         // block is held (IQ-009 I-AV1).
         state.blocks.lock().insert(cert_hash, block.clone());
         let _ = state.dag.write().await.insert(cert.clone());
+        // The insert changed this round's certificate count, which is what
+        // keeps the commit walk from skipping it; dropping the mark as well
+        // keeps the cache tidy (a walk may re-mark it; the count check
+        // refuses a stale mark).
+        state.inner.lock().await.settled_slots.remove(&target_round);
         // The author ratifies its own certificate on the Validator-Ring
         // side exactly as every other seated validator does on ingest.
         // Without this an author's certificate could only ever gather
@@ -6734,6 +6757,44 @@ async fn run_round_driver(
                 &self_label,
                 &log,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod settled_run_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// The merged skip equals a naive per-round lookup: same resume
+        /// round, same candidates left (perf-loop review L1).
+        #[test]
+        fn skip_settled_run_matches_per_round_lookup(
+            candidates in proptest::collection::btree_set(0u64..64, 1..40),
+            marks in proptest::collection::btree_map(0u64..64, 1usize..4, 0..40),
+            sizes in proptest::collection::btree_map(0u64..64, 1usize..4, 0..40),
+            gc in proptest::option::of(0u64..64),
+            start in any::<prop::sample::Index>(),
+        ) {
+            let cands: Vec<Round> = candidates.into_iter().collect();
+            let from = start.index(cands.len());
+            let first = cands[from];
+            let mut fast_rest = cands[from + 1..].iter().copied();
+            let fast = skip_settled_run(
+                first,
+                &mut fast_rest,
+                &marks,
+                sizes.range(first..).map(|(r, n)| (*r, *n)),
+                gc,
+            );
+            let skippable = |r: Round| {
+                is_obsolete(r, gc) || marks.get(&r) == Some(&sizes.get(&r).copied().unwrap_or(0))
+            };
+            let mut naive_rest = cands[from..].iter().copied();
+            let naive = naive_rest.by_ref().find(|r| !skippable(*r));
+            prop_assert_eq!(fast, naive);
+            prop_assert_eq!(fast_rest.collect::<Vec<_>>(), naive_rest.collect::<Vec<_>>());
         }
     }
 }
