@@ -130,6 +130,27 @@ pub async fn prove(
     Ok((proof, pk.verifying_key().clone()))
 }
 
+/// [`prove`] on an NVIDIA GPU through SP1's CUDA prover: same guest, same
+/// core STARK proof, checked by the same [`verify`]. See the `cuda`
+/// feature in `Cargo.toml` for what must already be on the host.
+#[cfg(feature = "cuda")]
+pub async fn prove_cuda(
+    salt: [u8; 32],
+    amounts: &[u128],
+) -> Result<(SP1ProofWithPublicValues, SP1VerifyingKey), String> {
+    let stdin = build_stdin(salt, amounts);
+    let client = ProverClient::builder().cuda().build().await;
+    let pk = client
+        .setup(Elf::Static(ELF))
+        .await
+        .map_err(|e| format!("setup failed: {e}"))?;
+    let proof = client
+        .prove(&pk, stdin)
+        .await
+        .map_err(|e| format!("proving failed: {e}"))?;
+    Ok((proof, pk.verifying_key().clone()))
+}
+
 /// Synchronous variant of [`prove`] — see [`verify_blocking`]'s doc for
 /// why a sync entry point exists alongside the async one.
 pub fn prove_blocking(

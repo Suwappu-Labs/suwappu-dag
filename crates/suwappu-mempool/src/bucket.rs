@@ -50,6 +50,18 @@ impl LeakyBucket {
         self.last_refill_ms
     }
 
+    /// Whether `n` tokens are available now (after refill), without taking
+    /// any; otherwise the milliseconds until they would be.
+    pub fn available(&mut self, n: u64, now_ms: u64) -> Result<(), u64> {
+        self.refill(now_ms);
+        let want = n as f64;
+        if self.tokens >= want {
+            Ok(())
+        } else {
+            Err(((want - self.tokens) / self.refill_per_ms).ceil() as u64)
+        }
+    }
+
     /// Try to consume one token. Returns `Ok(())` on success, or
     /// `Err(retry_after_ms)` indicating when the next token will be
     /// available.

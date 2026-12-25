@@ -434,6 +434,42 @@ When: `suwappu-devnet-halt` alarm fires.
 
 ---
 
+### 7.1 Round pacing and latency
+
+Commit latency is about 2.5 rounds. By default a validator proposes on its
+round timer (`round_ms`, 250 ms in the devnet configs), so p50 latency is
+roughly 700 ms however fast the network is. Set `min_round_ms` in
+`node.toml` to let a round close as soon as its parent quorum and the
+previous leader are present, never sooner than `min_round_ms` after the
+last proposal:
+
+```toml
+round_ms = 250      # pacing bound, leader-wait window, leader-timeout base
+min_round_ms = 25   # responsive rounds; unset = round_ms (timer only)
+```
+
+Measured with `scripts/perf/local-sat.sh` (4 validators on one 4-core
+host, 1.5k TPS):
+
+| Network | Setting | Round | p50 | p99 |
+|---|---|---|---|---|
+| 40 ms RTT (relay) | `round_ms = 50` | 50.6 ms | 149 ms | 221 ms |
+| 40 ms RTT (relay) | `round_ms = 25` | 37.3 ms | 122 ms | 185 ms |
+| 40 ms RTT (relay) | `round_ms = 250`, `min_round_ms = 10`, `gc_depth_rounds = 3000` | 23.7 ms | ~91 ms | ~145 ms |
+
+Shorter rounds cost CPU per round even when idle; keep `round_ms` large
+so the leader timeout (4 x `round_ms`) does not fire on network jitter.
+Use the same values on every validator.
+
+Rounds-denominated windows shrink in wall-clock time as rounds get
+faster. The node therefore refuses to start when `min_round_ms` is below
+10 ms (forward backfill could not keep up) or when
+`gc_depth_rounds x min_round_ms` is under 30 s (a restarting or joining
+validator could not catch up). Raise `gc_depth_rounds` in genesis
+(mesh-wide) to match: 3,000 for 10 ms, 1,200 for 25 ms. Also re-check
+`rounds_per_epoch` and `checkpoint_cadence_rounds` against the expected
+round time: each checkpoint writes a snapshot.
+
 ## 8. Snapshot + restore
 
 Per-validator EBS snapshot is the recovery point for forensics or

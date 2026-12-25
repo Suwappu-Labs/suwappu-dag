@@ -348,6 +348,11 @@ pub(crate) enum AuthOutcome {
     /// `ExitAuthority` / `EjectAuthority`), which requires the
     /// dual-signature rule — submit via `SubmitGoverned` instead.
     GovernanceRequiresCoSignature,
+    /// The intent is produced only by the node itself and never accepted
+    /// from a client (`EquivocationEvidence`, IQ-010 D3: the detector
+    /// carries it, bounded per block; a client path would let one signer
+    /// fill a block with ≈7 KB evidence entries — fifth S36 pass).
+    NodeOnlyIntent,
 }
 
 /// Resolve a `signer_pubkey_hash` against the seated Authority Ring and
@@ -401,6 +406,12 @@ pub(crate) fn is_governance_intent(intent: &Intent) -> bool {
     )
 }
 
+/// True for intents only the node itself produces; no ingress wire
+/// accepts them.
+pub(crate) fn is_node_only_intent(intent: &Intent) -> bool {
+    matches!(intent, Intent::EquivocationEvidence { .. })
+}
+
 pub(crate) async fn verify_signed_intent(
     state: &State,
     network_id: &str,
@@ -414,6 +425,9 @@ pub(crate) async fn verify_signed_intent(
     // submissions go through `verify_governed_intent`.
     if is_governance_intent(intent) {
         return AuthOutcome::GovernanceRequiresCoSignature;
+    }
+    if is_node_only_intent(intent) {
+        return AuthOutcome::NodeOnlyIntent;
     }
     verify_single_signature(
         state,
@@ -507,7 +521,9 @@ pub(crate) async fn verify_governed_intent(
         AuthOutcome::BadSignature => {
             return Err("governed submit: bad sponsor signature".to_string());
         }
-        AuthOutcome::GovernanceRequiresCoSignature => unreachable!("no gate in single-sig core"),
+        AuthOutcome::GovernanceRequiresCoSignature | AuthOutcome::NodeOnlyIntent => {
+            unreachable!("no gate in single-sig core")
+        }
     }
 
     // CO-SIGNER: a SECOND, distinct seated authority — for every
@@ -536,13 +552,24 @@ pub(crate) async fn verify_governed_intent(
         AuthOutcome::BadSignature => {
             return Err("governed submit: bad co-signature".to_string());
         }
-        AuthOutcome::GovernanceRequiresCoSignature => unreachable!("no gate in single-sig core"),
+        AuthOutcome::GovernanceRequiresCoSignature | AuthOutcome::NodeOnlyIntent => {
+            unreachable!("no gate in single-sig core")
+        }
     }
 
     // CANDIDATE proof-of-possession (AdmitAuthority only): the key being
     // admitted must itself sign the digest, so an admit cannot be forged
     // for a key nobody holds. This is IN ADDITION to the two seated
     // authorities above, not a substitute for the second one.
+    // Every signature field is exactly one ML-DSA-65 signature
+    // (`Signature::from_bytes` enforces the length for the two above and
+    // the candidate's below); an Exit/Eject carries no candidate field at
+    // all, so the envelope cannot be padded. Checked at ingress and again
+    // at commit, since both call this function (sixth S36 pass).
+    if !matches!(intent, Intent::AdmitAuthority { .. }) && !auth.candidate_pop_signature.is_empty()
+    {
+        return Err("governed submit: candidate PoP signature on a non-admit intent".to_string());
+    }
     if let Intent::AdmitAuthority {
         mldsa_public_key, ..
     } = intent
@@ -582,7 +609,7 @@ async fn handle_conn(
     network_id: String,
     idle_timeout_ms: u64,
 ) -> io::Result<()> {
-    loop {
+    'conn: loop {
         let bytes = match read_frame_with_timeout(&mut stream, idle_timeout_ms).await {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -602,6 +629,16 @@ async fn handle_conn(
                 signature,
                 signer_pubkey_hash,
             } => {
+                // Admission precheck before the signature (see SubmitBatch).
+                if let Err(e) =
+                    state
+                        .mempool
+                        .precheck(1, DEFAULT_INTENT_PRIORITY, Some(&peer_label), now_ms())
+                {
+                    let resp = ClientResponse::Err(format!("mempool: {}", e));
+                    write_response(&mut stream, &resp).await?;
+                    continue 'conn;
+                }
                 match verify_signed_intent(
                     &state,
                     &network_id,
@@ -632,6 +669,14 @@ async fn handle_conn(
                         let _ = write_response(&mut stream, &resp).await;
                         return Ok(());
                     }
+                    AuthOutcome::NodeOnlyIntent => {
+                        let resp = ClientResponse::Err(
+                            "auth: equivocation evidence is node-generated, not client-submittable"
+                                .to_string(),
+                        );
+                        let _ = write_response(&mut stream, &resp).await;
+                        return Ok(());
+                    }
                 }
                 let intent_hash: [u8; 32] =
                     blake3::hash(&crate::codec::encode(&intent).expect("intent serialize")).into();
@@ -643,9 +688,13 @@ async fn handle_conn(
                 ) {
                     Ok(_) => {}
                     Err(e) => {
+                        // Backpressure, not abuse: the connection stays open
+                        // so the client can retry without reconnecting (at
+                        // overload, closing it cost ~1k reconnects per second
+                        // per validator).
                         let resp = ClientResponse::Err(format!("mempool: {}", e));
-                        let _ = write_response(&mut stream, &resp).await;
-                        return Ok(());
+                        write_response(&mut stream, &resp).await?;
+                        continue 'conn;
                     }
                 }
                 log.emit(
@@ -666,6 +715,19 @@ async fn handle_conn(
                     ));
                     let _ = write_response(&mut stream, &resp).await;
                     return Ok(());
+                }
+                // Admission precheck BEFORE any signature work: a batch the
+                // mempool would refuse costs no ML-DSA verification (load
+                // shedding at overload; the connection stays open).
+                if let Err(e) = state.mempool.precheck(
+                    intents.len(),
+                    DEFAULT_INTENT_PRIORITY,
+                    Some(&peer_label),
+                    now_ms(),
+                ) {
+                    let resp = ClientResponse::Err(format!("mempool: {}", e));
+                    write_response(&mut stream, &resp).await?;
+                    continue 'conn;
                 }
                 // Verify every signature BEFORE pushing any intent so a
                 // bad sig anywhere in the batch rejects the whole batch
@@ -704,6 +766,14 @@ async fn handle_conn(
                             let _ = write_response(&mut stream, &resp).await;
                             return Ok(());
                         }
+                        AuthOutcome::NodeOnlyIntent => {
+                            let resp = ClientResponse::Err(
+                                "auth: equivocation evidence is node-generated, not client-submittable"
+                                    .to_string(),
+                            );
+                            let _ = write_response(&mut stream, &resp).await;
+                            return Ok(());
+                        }
                     }
                 }
                 // DAG-S29.2 + A3: amortise the ack roundtrip across N
@@ -722,9 +792,12 @@ async fn handle_conn(
                     ) {
                         Ok(_) => {}
                         Err(e) => {
+                            // Backpressure: reply and keep the connection
+                            // (see the single-intent path). Intents ahead of
+                            // the refused one stay admitted.
                             let resp = ClientResponse::Err(format!("mempool (mid-batch): {}", e));
-                            let _ = write_response(&mut stream, &resp).await;
-                            return Ok(());
+                            write_response(&mut stream, &resp).await?;
+                            continue 'conn;
                         }
                     }
                     log.emit(
@@ -762,9 +835,13 @@ async fn handle_conn(
                 ) {
                     Ok(_) => {}
                     Err(e) => {
+                        // Backpressure, not abuse: the connection stays open
+                        // so the client can retry without reconnecting (at
+                        // overload, closing it cost ~1k reconnects per second
+                        // per validator).
                         let resp = ClientResponse::Err(format!("mempool: {}", e));
-                        let _ = write_response(&mut stream, &resp).await;
-                        return Ok(());
+                        write_response(&mut stream, &resp).await?;
+                        continue 'conn;
                     }
                 }
                 log.emit(
@@ -963,11 +1040,27 @@ impl LoadGenClient {
     pub async fn submit_batch(&mut self, intents: Vec<Intent>) -> io::Result<Vec<[u8; 32]>> {
         let mut signatures: Vec<Vec<u8>> = Vec::with_capacity(intents.len());
         for intent in intents.iter() {
-            let digest = intent_signing_digest(&self.network_id, intent);
-            let signature = mldsa::sign(&digest, &self.secret_key)
-                .map_err(|e| io::Error::other(format!("sign: {:?}", e)))?;
-            signatures.push(signature.as_bytes().to_vec());
+            signatures.push(self.sign_intent(intent)?);
         }
+        self.submit_signed_batch(intents, signatures).await
+    }
+
+    /// Detached ML-DSA-65 signature over `intent`'s signing digest, as
+    /// `submit_batch` produces it. Lets a load generator sign ahead of a
+    /// measurement window (`submit_signed_batch`).
+    pub fn sign_intent(&self, intent: &Intent) -> io::Result<Vec<u8>> {
+        let digest = intent_signing_digest(&self.network_id, intent);
+        mldsa::sign(&digest, &self.secret_key)
+            .map(|s| s.as_bytes().to_vec())
+            .map_err(|e| io::Error::other(format!("sign: {:?}", e)))
+    }
+
+    /// Submit intents with signatures made earlier by `sign_intent`.
+    pub async fn submit_signed_batch(
+        &mut self,
+        intents: Vec<Intent>,
+        signatures: Vec<Vec<u8>>,
+    ) -> io::Result<Vec<[u8; 32]>> {
         let pkh = self.signer_pubkey_hash();
         let msg = ClientMessage::SubmitBatch {
             intents,
