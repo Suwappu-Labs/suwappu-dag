@@ -59,3 +59,37 @@ scripts/perf/teardown.sh
 
 7 × t3.small + EIPs ≈ $0.15/hr ≈ $3.50/day. A complete capture run is
 under an hour.
+
+# Local performance loop
+
+One host, four validators on loopback, no AWS and no cost. Rows go to
+`docs/perf/local-history.csv`; compare rows with the same options only.
+
+| Script | Purpose |
+|---|---|
+| `local-sat.sh` | One saturation run; options in its header. `DRY_RUN=1` prints the plan. |
+| `profile-verify-share.sh` | Share of validator CPU spent on ML-DSA-65 verification, the Amdahl bound, and a GO / NO-GO line for GPU offload (threshold 30%). Needs `perf`; without it, `VERIFY_US` gives a labelled estimate, and with neither it reports UNMEASURED. |
+| `gpu-host-run.sh` | Everything below on a machine with a GPU, in one resumable command. |
+| `render_history.py` | History CSV to an HTML page. |
+
+`NODE_CORES` and `LOADGEN_CORES` pin the two sides to separate cores
+(`taskset` lists; both or neither). Pinned rows end in
+`-pin-n<cores>-l<cores>`. The recorded 44.6k TPS ceiling is unpinned:
+validators and generators shared four cores.
+
+## On a machine with a GPU
+
+```sh
+scripts/perf/gpu-host-run.sh --check          # lists what is missing, installs nothing
+HOST_LABEL=my-gpu-box scripts/perf/gpu-host-run.sh
+```
+
+Inventory, offline release build, pinned saturation and overload runs,
+verification share, then GPU proving; results in `docs/perf/<HOST_LABEL>/`.
+Run it again to continue.
+
+The GPU step benchmarks the SP1 **reserve-coverage** proof (`zkvm/`), the
+only real circuit in the repo. The cross-chain DID STARK pipeline (DAG-S17)
+has no prover: `did_stark.rs` carries an ML-DSA-65 signature and an empty
+`fri_proof`, so there is nothing to run on a GPU until a guest is written.
+The commit walk and execution have no GPU mapping either.

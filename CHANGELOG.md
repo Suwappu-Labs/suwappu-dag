@@ -14,6 +14,17 @@ will coincide with mainnet genesis.
 
 ### Fixed
 
+- `Cargo.lock` refresh for nine of the thirteen advisories and the yanked
+  crate that `cargo-deny` reported on 2026-11-30: rustls 0.23.46,
+  rustls-webpki 0.103.16, webpki-roots 1.0.10, tokio 1.53.3, url 2.5.9,
+  ctutils 0.4.4, chacha20 0.10.2. The other four have no compatible
+  upgrade here.
+- Catch-up under load (`ingest_cert`). A certificate whose missing parent
+  was admitted by another inbox task at the same moment could be buffered
+  as an orphan nobody would wake; the parent is re-checked under the lock
+  that hands orphans over. Certificates the DAG already holds are refused
+  before their ML-DSA-65 signature is verified again. Found while
+  diagnosing the CI timeout of `joiner_catches_up_with_a_responsive_mesh`.
 - CI is green again on `main`'s own code. Three findings, one cause:
   every job used `dtolnay/rust-toolchain@stable` with nothing pinning
   what "stable" resolves to. Rust 1.98.0 shipped 2026-08-18, two days
@@ -43,6 +54,12 @@ will coincide with mainnet genesis.
     Verified the ban fires by downgrading h2 to 0.4.15 and re-running.
 
 ### Added
+
+- `scripts/perf/gpu-host-run.sh` (one resumable, offline command for the
+  measurements that need a bigger machine), `profile-verify-share.sh`
+  (ML-DSA-65 share of validator CPU with a go / no-go line), core pinning
+  in `local-sat.sh` (`NODE_CORES`, `LOADGEN_CORES`), and a CUDA backend
+  with `bench-cpu` / `bench-cuda` modes in `zkvm/reserve-coverage-host`.
 
 - **DAG-S34 (IQ-008): bounded DAG retention, durable commit log,
   checkpoint-anchored snapshot sync.** Closes `/goal` A6 and A7 at the
@@ -243,6 +260,8 @@ will coincide with mainnet genesis.
 
 ### Changed
 
+- A checkpoint signature frame borrows the one signer it needs instead of
+  cloning the signing committee (IQ-010 carried follow-up).
 - Renamed our consensus's internal identifier from `Mysticeti-C` to
   `DagBft-C` across crates, docs, and visuals. `Mysticeti-C` is not a
   generic term — it names a specific sub-protocol in Mysten Labs'
