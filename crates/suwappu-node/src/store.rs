@@ -134,6 +134,14 @@ impl RegistrySet {
         reg
     }
 
+    /// The member `id` of [`Self::signing_committee`], borrowed: `Some`
+    /// iff `id` is both registered and in the active committee.
+    pub fn signing_member(&self, id: u32) -> Option<&suwappu_authority::AuthorityMember> {
+        self.authority_registry
+            .get(id)
+            .filter(|_| self.committee.contains(id))
+    }
+
     /// Canonical commitment: `blake3("SUWAPPU-REGISTRY-ROOT-V2" ||
     /// bincode(self))`. The registries are `BTreeMap`-backed and the
     /// committee is sorted, so the encoding is deterministic.

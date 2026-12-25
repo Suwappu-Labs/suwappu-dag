@@ -1545,10 +1545,7 @@ async fn run_inbox(
                     // member's would be buffered but never ratifiable
                     // (`ratify_checkpoint` refuses unknown signers), and
                     // would pin that height for ever (second S36 pass).
-                    let committee = verification_committee(&state).await;
-                    let pk = committee.get(msg.authority).and_then(|m| {
-                        suwappu_crypto::mldsa::PublicKey::from_bytes(&m.public_key_bytes).ok()
-                    });
+                    let pk = verification_key(&state, msg.authority).await;
                     let valid = pk.is_some_and(|pk| {
                         suwappu_crypto::mldsa::Signature::from_bytes(&msg.signature)
                             .map(|sig| {
@@ -2686,6 +2683,11 @@ fn now_unix_ms() -> u64 {
 /// a joiner could not verify.
 async fn verification_committee(state: &State) -> AuthorityRegistry {
     let inner = state.inner.lock().await;
+    verification_committee_at(state, &inner)
+}
+
+/// [`verification_committee`] for a caller already holding `inner`.
+fn verification_committee_at(state: &State, inner: &StateInner) -> AuthorityRegistry {
     match &inner.latest_checkpoint {
         // IQ-010 D6: the signing committee is the ACTIVE subset of the
         // bound registry. A registered-but-inactive member (admitted,
@@ -2694,6 +2696,22 @@ async fn verification_committee(state: &State) -> AuthorityRegistry {
         Some(b) => b.registries.signing_committee(),
         None => state.genesis_authority_registry.clone(),
     }
+}
+
+/// `authority`'s registered key iff it is a member of
+/// [`verification_committee`], without cloning the registry: a checkpoint
+/// signature frame needs one member, and it arrives once per member per
+/// checkpoint.
+async fn verification_key(
+    state: &State,
+    authority: AuthorityId,
+) -> Option<suwappu_crypto::mldsa::PublicKey> {
+    let inner = state.inner.lock().await;
+    let member = match &inner.latest_checkpoint {
+        Some(b) => b.registries.signing_member(authority),
+        None => state.genesis_authority_registry.get(authority),
+    }?;
+    suwappu_crypto::mldsa::PublicKey::from_bytes(&member.public_key_bytes).ok()
 }
 
 /// IQ-008 D5: a committed leader crossed a checkpoint boundary. Build the
@@ -3015,8 +3033,7 @@ async fn buffer_checkpoint_sig(state: &State, ck: &Checkpoint, sig: CheckpointSi
 /// co-signed one) has a quorum of verified signatures under the
 /// verification committee, ratify it, record the bundle, and persist.
 async fn try_aggregate_checkpoint(state: &State, hash: [u8; 32], self_label: &str, log: &EventLog) {
-    let committee = verification_committee(state).await;
-    let (ck, sigs, snapshot) = {
+    let (ck, sigs, snapshot, committee) = {
         let inner = state.inner.lock().await;
         let Some((ck, snap)) = inner.emitted_checkpoints.get(&hash).cloned() else {
             return;
@@ -3033,7 +3050,11 @@ async fn try_aggregate_checkpoint(state: &State, hash: [u8; 32], self_label: &st
             .get(&hash)
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
-        (ck, sigs, Some(snap))
+        // Built after the early returns: signature frames that arrive
+        // before this node emitted the checkpoint, or after it was
+        // ratified, never pay for the registry clone.
+        let committee = verification_committee_at(state, &inner);
+        (ck, sigs, Some(snap), committee)
     };
     // Defence in depth for the inbox filter: `ratify_checkpoint` refuses
     // the whole set on one unknown signer.
