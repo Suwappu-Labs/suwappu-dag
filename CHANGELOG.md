@@ -14,11 +14,11 @@ will coincide with mainnet genesis.
 
 ### Fixed
 
-- `Cargo.lock` refresh for nine of the thirteen advisories and the yanked
-  crate that `cargo-deny` reported on 2026-11-30: rustls 0.23.46,
-  rustls-webpki 0.103.16, webpki-roots 1.0.10, tokio 1.53.3, url 2.5.9,
-  ctutils 0.4.4, chacha20 0.10.2. The other four have no compatible
-  upgrade here.
+- `Cargo.lock` refresh for every `cargo-deny` finding with a compatible
+  upgrade: rustls 0.23.46, rustls-webpki 0.103.16, webpki-roots 1.0.10,
+  tokio 1.53.3, url 2.5.9, ctutils 0.4.4, chacha20 0.10.2 and serde_json.
+  Five advisories, in crypto-bigint, chrono and the two pqcrypto crates,
+  have none and keep the job red.
 - Catch-up under load (`ingest_cert`). A certificate whose missing parent
   was admitted by another inbox task at the same moment could be buffered
   as an orphan nobody would wake; the parent is re-checked under the lock
