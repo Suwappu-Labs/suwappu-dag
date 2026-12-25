@@ -17,3 +17,10 @@ sp1-sdk = { version = "6.0", features = ["blocking"] }
 tokio = { version = "1", features = ["full"] }
 sha3 = "0.10"
 hex = "0.4"
+
+[features]
+# GPU proving (`bench-cuda`). The SDK drives a separate `sp1-gpu-server`
+# process and downloads that binary into ~/.sp1/bin when it is missing or
+# of another version: scripts/perf/gpu-host-run.sh checks it is in place
+# first, so that a benchmark never fetches anything.
+cuda = ["sp1-sdk/cuda"]
