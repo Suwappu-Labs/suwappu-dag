@@ -2562,10 +2562,14 @@ async fn ingest_cert(
                     // admitting task inserts first and takes the orphans
                     // under `inner` second, so either the parent is visible
                     // here or that task will find the entry pushed below.
-                    if state.dag.read().await.contains(&missing) {
+                    // A tombstone counts: insert accepts a pruned parent.
+                    let dag = state.dag.read().await;
+                    if dag.contains(&missing) || dag.is_tombstoned(&missing) {
+                        drop(dag);
                         work.push(c);
                         continue;
                     }
+                    drop(dag);
                     // One buffered copy per certificate, and at most
                     // `MAX_CERTS_PER_AUTHOR_ROUND` per (author, round) as
                     // for parking: a replayed or minted-at-will orphan
