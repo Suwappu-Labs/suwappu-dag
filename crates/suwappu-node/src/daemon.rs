@@ -2177,6 +2177,26 @@ async fn ingest_cert(
             debug!(peer = %from.0, author = c.author, round, parents = c.parents.len(), "inbox: cert parents duplicated or wider than any honest proposal, dropped");
             continue;
         }
+        // A redelivery of a certificate the DAG holds together with its
+        // block changes nothing below: the hash covers every signed field,
+        // the signature was verified when it was admitted, and the insert
+        // ends in `DuplicateCertificate`. Answered here, before the ML-DSA
+        // verification: backfill asks two peers for each round and asks
+        // again for rounds above a frontier that has not moved yet, so a
+        // node catching up receives most certificates several times and
+        // would spend its catch-up CPU verifying the copies.
+        let already_admitted = {
+            let dag = state.dag.read().await;
+            dag.contains(&h)
+                && state
+                    .blocks
+                    .lock()
+                    .get(&h)
+                    .is_some_and(|b| block_matches_header(b, cert_header(&c)))
+        };
+        if already_admitted {
+            continue;
+        }
         let registered_key = state
             .authority_registry
             .read()
@@ -2536,6 +2556,19 @@ async fn ingest_cert(
                 let send_fetch;
                 {
                     let mut inner = state.inner.lock().await;
+                    // The parent may have been admitted by another inbox
+                    // task after this insert failed. That task has already
+                    // taken the orphans waiting on it, so buffering now
+                    // would strand this certificate (nothing wakes it, and
+                    // a redelivered parent is a duplicate) until it is
+                    // itself redelivered. Decided under `inner`: the
+                    // admitting task inserts first and takes the orphans
+                    // under `inner` second, so either the parent is visible
+                    // here or that task will find the entry pushed below.
+                    if state.dag.read().await.contains(&missing) {
+                        work.push(c);
+                        continue;
+                    }
                     // One buffered copy per certificate, and at most
                     // `MAX_CERTS_PER_AUTHOR_ROUND` per (author, round) as
                     // for parking: a replayed or minted-at-will orphan
@@ -8624,7 +8657,23 @@ mod tests {
                 }
             }
         }
-        let jf = agreed.expect("joiner never caught up with the responsive mesh");
+        let Some(jf) = agreed else {
+            // Say which leg stalled: the DAG (certificates missing or
+            // buffered as orphans), the blocks, or the commit walk.
+            let tip = history.keys().max().copied().unwrap_or(0);
+            let inner = joiner.state.inner.lock().await;
+            let dag = joiner.state.dag.read().await;
+            panic!(
+                "joiner never caught up with the responsive mesh: frontier={:?} seed_tip={tip} \
+                 dag_tip={:?} sync_tip={} orphans={} inflight={} awaiting_block={}",
+                inner.last_committed_leader_round,
+                dag.max_round(),
+                inner.sync_tip,
+                inner.orphans.values().map(|v| v.len()).sum::<usize>(),
+                inner.inflight_fetches.len(),
+                inner.awaiting_block.len(),
+            );
+        };
         assert!(jf > 100, "joiner frontier {jf} is not past the start lead");
     }
 
@@ -10981,8 +11030,9 @@ mod tests {
                 .collect();
             inner.orphans.insert(CertHash([0xEE; 32]), fillers);
         }
-        // Redelivery of C: `UnknownParent`, buffer full, refused — and
-        // the block of the admitted C is still held.
+        // Redelivery of C, whose parent the DAG no longer knows: refused
+        // (as already admitted, before the parent check or the full
+        // buffer are consulted) and the block of C is still held.
         assert!(ingest_cert(&state, c, &from, None).await.is_empty());
         assert!(state.dag.read().await.contains(&h));
         assert!(
@@ -10994,7 +11044,7 @@ mod tests {
             "refused redelivery released the block of an admitted certificate"
         );
         // A plain redelivery of an admitted certificate whose parents are
-        // live takes the `DuplicateCertificate` arm: the block stays too.
+        // live: the block stays too.
         let live = prev[1];
         let live_cert = state.dag.read().await.get(&live).cloned().unwrap();
         assert!(ingest_cert(&state, live_cert, &from, None).await.is_empty());
